@@ -1015,11 +1015,13 @@ function openSummary(session) {
   openSheet((close) => html`<${FinishSheet} session=${session} rows=${buildRows(session)} review onClose=${close} />`);
 }
 
-const hasSets = (session) => app.store.setsOf(session.id).length > 0;
+// The same test as the button above «Готово»: sets of the exercises the workout lists.
+const hasSets = (session) => session.items.some((it) => app.store.setsOf(session.id, it.slotId).length > 0);
 
 // How long the workout took: from «Начать» to the last set. A finished workout keeps the moment it
-// was finished (sets added later from «История» don't stretch it); a workout typed in as text has no
-// real time, and a workout finished the next day says nothing true, so neither shows minutes.
+// was finished, which is its last set then (sets added later from «История» don't stretch it); a
+// workout typed in as text has no real time, and sets spread over more than 6 hours (a set entered
+// afterwards, the next morning) say nothing true, so neither shows minutes.
 function workoutMinutes(session, rows, review) {
   const sets = rows.flatMap((r) => r.sets);
   if (!sets.length || !session.startedAt) return 0;

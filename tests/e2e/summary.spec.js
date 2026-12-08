@@ -108,7 +108,7 @@ test('the first workout of its week has nothing to compare with and no real time
   await expect(summary(page).locator('.row').first()).toContainText('нет сравнения');
 });
 
-test('a workout finished the next morning shows no minutes; one with no sets has no «Итог тренировки»', async ({ page }) => {
+test('sets spread over more than 6 hours show no minutes; a workout with no sets has no «Итог тренировки»', async ({ page }) => {
   await seed(page);
   await page.evaluate(async ({ MIN }) => {
     const { store } = window.__trainer;
