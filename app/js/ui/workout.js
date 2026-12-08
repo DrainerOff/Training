@@ -153,7 +153,10 @@ export function Workout({ session, mode = 'live', syncStatus }) {
       <div class="finish">
         ${live
           ? html`<button type="button" class="btn btn--primary btn--block btn--big" onClick=${() => openFinish(session, rows)}>Завершить тренировку</button>`
-          : html`<button type="button" class="btn btn--primary btn--block btn--big" onClick=${() => app.ui.back()}>Готово</button>`}
+          : html`${rows.some((r) => r.sets.length)
+              ? html`<button type="button" class="btn btn--block finish__summary" onClick=${() => openSummary(session)}>Итог тренировки</button>`
+              : null}
+            <button type="button" class="btn btn--primary btn--block btn--big" onClick=${() => app.ui.back()}>Готово</button>`}
       </div>
     </main>
     ${active
@@ -901,7 +904,10 @@ function openSessionMenu(session, mode) {
     ${mode === 'live'
       ? html`<button type="button" class="choice" onClick=${() => { close(); openFinish(session, buildRows(session)); }}>
           <span class="choice__main">Завершить тренировку</span></button>`
-      : null}
+      : hasSets(session)
+        ? html`<button type="button" class="choice" onClick=${() => { close(); openSummary(session); }}>
+            <span class="choice__main">Итог тренировки</span></button>`
+        : null}
     <button type="button" class="choice btn--danger" onClick=${async () => {
       close();
       const ok = await confirmSheet({ title: 'Удалить тренировку?', text: 'Все подходы этой тренировки будут удалены и из таблицы.', okLabel: 'Удалить', danger: true });
@@ -1003,11 +1009,32 @@ function openFinish(session, rows) {
   openSheet((close) => html`<${FinishSheet} session=${session} rows=${rows} onClose=${close} />`);
 }
 
-function FinishSheet({ session, rows, onClose }) {
+// The same «Итог тренировки» for a workout opened from «История»: only to look at, nothing to
+// finish. The rows are built when it opens, so the comparison is the one of that workout's date.
+function openSummary(session) {
+  openSheet((close) => html`<${FinishSheet} session=${session} rows=${buildRows(session)} review onClose=${close} />`);
+}
+
+const hasSets = (session) => app.store.setsOf(session.id).length > 0;
+
+// How long the workout took: from «Начать» to the last set. A finished workout keeps the moment it
+// was finished (sets added later from «История» don't stretch it); a workout typed in as text has no
+// real time, and a workout finished the next day says nothing true, so neither shows minutes.
+function workoutMinutes(session, rows, review) {
+  const sets = rows.flatMap((r) => r.sets);
+  if (!sets.length || !session.startedAt) return 0;
+  const end = review && session.finishedAt ? session.finishedAt : Math.max(...sets.map((s) => s.createdAt));
+  const minutes = Math.round((end - session.startedAt) / 60000);
+  if (!Number.isFinite(minutes)) return 0;
+  return review && minutes > MAX_SUMMARY_MIN ? 0 : minutes;
+}
+const MAX_SUMMARY_MIN = 6 * 60;
+
+function FinishSheet({ session, rows, onClose, review = false }) {
   const { bodyweightAt, shareOf } = derived();
   const missing = rows.reduce((t, r) => t + (r.skipped ? 0 : Math.max(0, r.target.sets - r.working)), 0);
   const allSets = rows.reduce((t, r) => t + r.sets.length, 0);
-  const minutes = allSets ? Math.round((Math.max(...rows.flatMap((r) => r.sets.map((s) => s.createdAt))) - session.startedAt) / 60000) : 0;
+  const minutes = workoutMinutes(session, rows, review);
   const finish = async () => {
     await app.store.finishSession(session.id);
     local.set(`active:${session.id}`, null);
@@ -1015,7 +1042,9 @@ function FinishSheet({ session, rows, onClose }) {
     app.ui.go({ tab: 'today', view: null });
     app.ui.toast('Тренировка сохранена');
   };
-  const footer = html`
+  const footer = review
+    ? html`<button type="button" class="btn btn--primary" onClick=${onClose}>Закрыть</button>`
+    : html`
     <button type="button" class="btn" onClick=${onClose}>Продолжить</button>
     <button type="button" class="btn btn--primary" onClick=${finish}>Завершить</button>`;
   return html`<${Sheet} title="Итог тренировки" onClose=${onClose} footer=${footer}>
@@ -1033,7 +1062,7 @@ function FinishSheet({ session, rows, onClose }) {
         </li>`;
       })}
     </ul>
-    ${missing > 0 ? html`<p class="warn-line">Не выполнено подходов по плану: ${missing}. Можно завершить и так.</p>` : null}
+    ${missing > 0 ? html`<p class="warn-line">Не выполнено подходов по плану: ${missing}.${review ? '' : ' Можно завершить и так.'}</p>` : null}
   <//>`;
 }
 

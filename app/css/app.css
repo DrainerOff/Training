@@ -1102,6 +1102,9 @@ p {
 .finish {
   margin: 26px 0 8px;
 }
+.finish__summary {
+  margin-bottom: 10px;
+}
 
 /* ---------------------------------------------------------------- composer (thumb zone) */
 
