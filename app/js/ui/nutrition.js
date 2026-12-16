@@ -13,7 +13,7 @@ import {
   parseNutritionText, parseNutritionCsv, planNutritionImport, applyExternal, ACTION_TEXT,
 } from '../lib/nutrition.js';
 import { liveItems } from '../lib/food.js';
-import { FoodToday, FoodAddButton, openDiaryDay } from './food.js';
+import { FoodToday, FoodAddButton, openDiaryDay, diaryOn } from './food.js';
 
 export const dayStartHour = () => {
   const h = Number(app.store.state.kv.nutritionDayStart);
@@ -39,7 +39,7 @@ export function Nutrition() {
   const [more, setMore] = useState(false);
   // An empty catalog and nothing eaten today: «Питание» as before the diary, plus «+ Еда».
   const foods = liveItems(st.foodItems).length;
-  const diary = foods > 0 || app.store.foodEntries(today).length > 0;
+  const diary = diaryOn(today);
   const conflicts = app.store.diaryConflicts();
   // A diary day opens its own sheet (the entries, close / open, «Итог дня вручную»).
   const openDate = (date) => (app.store.foodEntries(date).length ? openDiaryDay(date) : openDay(date));

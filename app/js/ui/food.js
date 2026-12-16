@@ -124,6 +124,12 @@ function EntryRows({ entries, label }) {
 
 // ---------------------------------------------------------------- «+ Еда»
 
+// The diary is on once the catalog has something to pick or something was eaten today; before that
+// «Питание» stays as it was (the friend without a catalog sees only the «+ Еда» button).
+export function diaryOn(date) {
+  return liveItems(app.store.state.foodItems).length > 0 || app.store.foodEntries(date).length > 0;
+}
+
 export function FoodAddButton() {
   return html`<button type="button" class="food-add" aria-label="Добавить еду" onClick=${() => openPicker()}><${Icon} name="plus" />Еда</button>`;
 }
@@ -164,7 +170,7 @@ function Picker({ date, onClose }) {
       <h3>Каталог пуст</h3>
       <p class="muted">Блюда, напитки и домашняя еда с КБЖУ. Добавьте их по одному или загрузите таблицей CSV.</p>
       <div class="btn-stack">
-        <button type="button" class="btn btn--primary" onClick=${() => openCatalogForm()}>Добавить блюдо</button>
+        <button type="button" class="btn btn--primary" onClick=${() => openCatalogForm((item) => item?.name && setQuery(item.name))}>Добавить блюдо</button>
         <button type="button" class="btn" onClick=${() => app.ui.go({ view: { type: 'food-catalog' } })}>Импорт из CSV</button>
       </div>
     </div>`;
@@ -191,8 +197,8 @@ function Picker({ date, onClose }) {
     };
     body = html`
       ${more
-        ? html`<h3 class="section-title">Ещё из ${placeName(more.place)}</h3>
-            <ul class="rows" aria-label=${`Ещё из ${placeName(more.place)}`}>${moreRows.map((r) => row(r, 'more'))}</ul>
+        ? html`<h3 class="section-title">Ещё из «${placeName(more.place)}»</h3>
+            <ul class="rows" aria-label=${`Ещё из «${placeName(more.place)}»`}>${moreRows.map((r) => row(r, 'more'))}</ul>
             ${more.rows.length > MAX_MORE && !allMore
               ? html`<button type="button" class="btn btn--block btn--quiet" onClick=${() => setAllMore(true)}>Показать все (${more.rows.length})</button>`
               : null}`

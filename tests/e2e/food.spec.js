@@ -115,6 +115,41 @@ test('an empty catalog: «Питание» as before plus «+ Еда»; the pick
   await expect(add).toHaveCount(0);
 });
 
+test('the «+» at the top: the day total while the catalog is empty, the food picker once it is not; the paths into the catalog', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-12-16T13:00:00+03:00'));
+  await open(page);
+  await nutritionTab(page);
+  await expect(page.getByRole('button', { name: 'Записать еду' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Записать итог дня' }).click();
+  await expect(page.getByRole('dialog', { name: 'Итог дня' })).toBeVisible();
+  await page.getByRole('dialog', { name: 'Итог дня' }).getByRole('button', { name: 'Закрыть', exact: true }).click();
+
+  // An empty picker → «Добавить блюдо» opens the catalog form; the saved dish is in the picker at once.
+  const sheet = await openPicker(page);
+  await sheet.getByRole('button', { name: 'Добавить блюдо' }).click();
+  const form = page.getByRole('dialog', { name: 'Новое блюдо' });
+  await form.getByLabel('Название *').fill('Тестовый омлет');
+  await form.getByLabel('Место').fill('Дом');
+  await form.getByLabel(/^Ккал/).fill('300');
+  await form.getByRole('button', { name: 'Сохранить' }).click();
+  await expect(form).toHaveCount(0);
+  await expect(sheet.getByRole('list', { name: 'Найдено' })).toContainText('Тестовый омлет');
+  await sheet.getByRole('button', { name: 'Закрыть', exact: true }).click();
+
+  // Now the diary is on: the «+» at the top opens the picker too, the day total stays on «Записать день».
+  await expect(page.getByRole('button', { name: 'Записать итог дня' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Записать еду' }).click();
+  await expect(picker(page)).toBeVisible();
+  await picker(page).getByRole('button', { name: 'Закрыть', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Записать день' })).toBeVisible();
+
+  // «Каталог еды» in «Загрузка и ChatGPT» opens the catalog screen; «Назад» comes back.
+  await page.getByRole('button', { name: /^Каталог еды/ }).click();
+  await expect(page.getByRole('heading', { name: 'Каталог еды' })).toBeVisible();
+  await page.getByRole('button', { name: 'Назад' }).click();
+  await expect(page.getByRole('heading', { name: 'Питание', exact: true })).toBeVisible();
+});
+
 test('one tap adds a portion: toast, «Записи дня», bars against the goals, a diary draft; «Отменить» takes it back; a double tap adds once', async ({ page }) => {
   await page.clock.setFixedTime(new Date('2026-12-16T13:05:00+03:00'));
   await open(page);
@@ -292,7 +327,7 @@ test('a sauce half eaten via «…» (40 ккал); a cola of 500 мл (210 кк
   await expect(dayRows(page).getByRole('button', { name: /Протеиновый напиток/ })).toContainText('330 мл');
 });
 
-test('«Ещё из Столовая Тест» after a dish from there, gone 91 minutes later', async ({ page }) => {
+test('«Ещё из «Столовая Тест»» after a dish from there, gone 91 minutes later', async ({ page }) => {
   await page.clock.setFixedTime(new Date('2026-12-16T13:00:00+03:00'));
   await open(page);
   await importCatalog(page);
@@ -311,7 +346,7 @@ test('«Ещё из Столовая Тест» after a dish from there, gone 91
   await expect(st.locator('.row__title')).toHaveText(['Картофельное пюре', 'Котлета по-киевски', 'Люля-кебаб из курицы', 'Салат «Цезарь», малый']);
   await expect(pickRow(sheet, 'Салат «Цезарь», малый')).toContainText('≈260 ккал');
   await pickRow(sheet, 'Котлета по-киевски').click();
-  const more = sheet.getByRole('list', { name: 'Ещё из Столовая Тест' });
+  const more = sheet.getByRole('list', { name: 'Ещё из «Столовая Тест»' });
   await expect(more).toBeVisible();
   await expect(more.locator('.row__title').first()).toHaveText('Котлета по-киевски');
   await expect(more).toContainText('Картофельное пюре');
