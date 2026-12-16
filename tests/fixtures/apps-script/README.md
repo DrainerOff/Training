@@ -24,3 +24,9 @@ updates to API 5, and that «Команды» keep working with it.
 owner updates to API 6 and that the restore check names what that script does not store.
 `tests/server/release-1.3.test.js` installs it on a sheet with v1.2.0 data, updates it to the current
 `Code.gs` and checks that every cell stays and the nutrition sheets are added.
+
+`Code.api6.gs` — `apps-script/Code.gs` of v1.8.0 (2aff303, API 6, with the nutrition sheets, without
+`App_FoodCatalog` / `App_FoodLog` / `App_FoodInbox` and without the nutrition source `diary`).
+`tests/server/release-1.9.test.js` installs it on a sheet with v1.8.0 data, updates it to the current
+`Code.gs` and checks that every cell stays and the food sheets are added; `tests/server/food-sync.test.js`
+checks that it refuses a day summed from the food diary (the app keeps such days until the owner updates).

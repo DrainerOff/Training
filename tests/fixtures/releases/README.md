@@ -14,7 +14,9 @@ font) from `shared/fonts/`.
   iPhone runs before v1.1.0 (body measurements and sleep, IndexedDB version 4);
 * `05f067e/` — v1.2.0 from `main` («Табло», phases, IndexedDB version 5): what the owner's iPhone
   runs before v1.3.0 (nutrition, IndexedDB version 6). `tests/e2e/release-1.3.spec.js` updates it,
-  goes back and forward again; `tests/server/release-1.3.test.js` syncs it next to v1.3 on API 6.
+  goes back and forward again; `tests/server/release-1.3.test.js` syncs it next to v1.3 on API 6;
+* `2aff303/` — v1.8.0 from `main` (IndexedDB version 6): what the owner's iPhone runs before v1.9.0
+  (food diary, IndexedDB version 7). `tests/server/release-1.9.test.js` syncs it with API 7.
 
 `tests/e2e/update.spec.js`, `blockers.spec.js`, `records.spec.js`, `release.spec.js` and `release-1.3.spec.js` install a release, record data in
 it, then publish the current code over it and check that the update keeps the IndexedDB data,
