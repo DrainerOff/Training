@@ -63,7 +63,7 @@ test('API 5 → API 6 on the same sheet: every cell stays, bw_share appended, th
   for (const n of ['App_Nutrition', 'App_NutritionGoals', 'App_NutritionInbox']) assert.equal(table(gas, n), null, n);
 
   gas.redeploy();
-  assert.equal(gas.post({ action: 'ping', token }).api, 6);
+  assert.equal(gas.post({ action: 'ping', token }).api, 7);
   const phone = await v130(gas, token);
   await phone.sync.syncNow();
   assert.equal(phone.sync.status.state, 'idle');
