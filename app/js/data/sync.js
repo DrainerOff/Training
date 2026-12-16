@@ -2,15 +2,15 @@
 // round-trip. Safe to retry at any point — the server upserts by record id, so a lost
 // response followed by a resend never creates a duplicate set.
 
-export const API_VERSION = 6;
+export const API_VERSION = 7;
 const BATCH = 200;
 // What an Apps Script that predates the `ack` map per entity understood.
 const LEGACY_ENTITIES = ['sessions', 'sets', 'metrics'];
 // Entities added after the first release. A device that synced with an older release moved its
 // cursor past their rows without keeping them, so each is pulled once from the very start (the
 // merge is idempotent); `<entity>Pulled` in kv marks it done.
-const CATCH_UP = ['records', 'exercises', 'body', 'sleep', 'phases', 'nutrition', 'nutritionGoals'];
-// What waits on the phone while the Apps Script doesn't know the entity yet.
+const CATCH_UP = ['records', 'exercises', 'body', 'sleep', 'phases', 'nutrition', 'nutritionGoals', 'foodItems', 'foodLog'];
+// What waits on the phone while the Apps Script doesn't know the entity (or the kind of record) yet.
 const WAITING_LABEL = {
   records: 'рекорды, добавленные вручную',
   exercises: 'настройки упражнений',
@@ -19,10 +19,17 @@ const WAITING_LABEL = {
   phases: 'режимы набора и сушки',
   nutrition: 'питание по дням',
   nutritionGoals: 'цели по питанию',
+  foodItems: 'каталог еды',
+  foodLog: 'дневник еды',
+  'nutrition:diary': 'итоги дня из дневника',
 };
+// Records that need a newer Apps Script than their entity: a day summed from the food diary is a
+// nutrition record, but API 6 refuses its source 'diary'. They wait like an entity the script
+// doesn't know, by the version the script last named in its answer (kv serverApi).
+const NEEDS = [{ key: 'nutrition:diary', entity: 'nutrition', api: 7, test: (r) => r?.source === 'diary' }];
 
 // Everything a sync carries, in the order the restore check lists it.
-export const SYNCED = ['sessions', 'sets', 'metrics', 'records', 'exercises', 'body', 'sleep', 'phases', 'nutrition', 'nutritionGoals'];
+export const SYNCED = ['sessions', 'sets', 'metrics', 'records', 'exercises', 'body', 'sleep', 'phases', 'nutrition', 'nutritionGoals', 'foodItems', 'foodLog'];
 export const ENTITY_LABEL = {
   sessions: 'тренировки',
   sets: 'подходы',
@@ -34,6 +41,8 @@ export const ENTITY_LABEL = {
   phases: 'режимы набора и сушки',
   nutrition: 'питание по дням',
   nutritionGoals: 'цели по питанию',
+  foodItems: 'каталог еды',
+  foodLog: 'дневник еды',
 };
 
 // What a new phone would get from the sheet, compared record by record with this one; read-only on
@@ -160,14 +169,30 @@ export function createSync(store, { transport = fetchTransport, now = () => Date
   let again = false;
   let timer = null;
   // Entities the connected Apps Script doesn't know yet (records before API 2, exercise settings
-  // before API 3, body and sleep before API 4): they wait on the phone. They are not "pending" — nothing to retry until
-  // Code.gs is updated.
+  // before API 3, body and sleep before API 4, food before API 7): they wait on the phone. They are
+  // not "pending" — nothing to retry until Code.gs is updated.
   const unknown = new Set();
+
+  const needOf = (entity, rec) => NEEDS.find((n) => n.entity === entity && n.test(rec)) || null;
+  const serverApi = () => {
+    const v = store.state.kv.serverApi;
+    return Number.isFinite(v) ? v : null;
+  };
+  // Why an outbox entry waits for a Code.gs update (its key in waitingBy), or null. A record that
+  // needs a newer script is sent while the script's version is not known yet.
+  function waitsFor(e) {
+    if (unknown.has(e.entity)) return e.entity;
+    const api = serverApi();
+    if (api == null || !NEEDS.some((n) => n.entity === e.entity && api < n.api)) return null;
+    const need = needOf(e.entity, store.state[e.entity]?.get(e.id));
+    return need && api < need.api ? need.key : null;
+  }
 
   function update(patch) {
     const counts = new Map();
-    if (unknown.size) {
-      for (const e of store.state.outbox.values()) if (unknown.has(e.entity)) counts.set(e.entity, (counts.get(e.entity) || 0) + 1);
+    for (const e of store.state.outbox.values()) {
+      const key = waitsFor(e);
+      if (key) counts.set(key, (counts.get(key) || 0) + 1);
     }
     const waiting = [...counts.values()].reduce((a, n) => a + n, 0);
     const what = [...counts].map(([entity, n]) => `${WAITING_LABEL[entity] || entity} — ${n}`).join('; ');
@@ -195,7 +220,7 @@ export function createSync(store, { transport = fetchTransport, now = () => Date
   // which entities it knows, so they go in the next request once it does). Refused records go last.
   // Entries the sheet can't take now never fill every request and keep a set logged after them
   // from reaching the sheet.
-  const sendable = (tried) => (e) => !tried.has(e.key) && !unknown.has(e.entity);
+  const sendable = (tried) => (e) => !tried.has(e.key) && !waitsFor(e);
   async function round(cfg, tried) {
     const byAge = (a, b) => a.updatedAt - b.updatedAt;
     const open = [...store.state.outbox.values()].filter(sendable(tried));
@@ -214,7 +239,7 @@ export function createSync(store, { transport = fetchTransport, now = () => Date
       const rec = store.state[e.entity]?.get(e.id);
       if (!rec || !push[e.entity]) continue;
       push[e.entity].push(rec);
-      sent.push({ key: e.key, entity: e.entity, updatedAt: rec.updatedAt });
+      sent.push({ key: e.key, entity: e.entity, updatedAt: rec.updatedAt, need: needOf(e.entity, rec) });
     }
     const behind = CATCH_UP.filter((entity) => !store.state.kv[`${entity}Pulled`]);
     const catchUp = behind.length ? Object.fromEntries(behind.map((entity) => [entity, 0])) : undefined;
@@ -239,14 +264,18 @@ export function createSync(store, { transport = fetchTransport, now = () => Date
       if (known.has(entity)) unknown.delete(entity);
       else unknown.add(entity);
     }
+    // The script's version: a record that needs a newer one and was refused waits for the update
+    // (not an error); once the answer names a version that takes it, it goes in the next request.
+    const api = Number(res.api) > 0 ? Number(res.api) : null;
     for (const x of sent) {
-      if (refused.has(x.key)) refusedAt.set(x.key, x.updatedAt);
+      if (refused.has(x.key) && !(x.need && api != null && api < x.need.api)) refusedAt.set(x.key, x.updatedAt);
       else refusedAt.delete(x.key);
     }
     await store.ack(accepted);
     await store.applyRemote(res.pull || {});
     await store.setKV({
       cursor: Math.max(store.state.kv.cursor || 0, Number(res.cursor) || 0),
+      ...(api != null ? { serverApi: api } : {}),
       programSince: Math.max(store.state.kv.programSince || 0, Number(res.programUpdatedAt) || 0),
       // API 6: when «Команды» last delivered Health data (times and counts from App_HealthLog).
       ...(res.ingest && typeof res.ingest === 'object' ? { ingest: res.ingest } : {}),

@@ -93,6 +93,9 @@ test('import with a preview; re-import adds nothing; undo removes the whole impo
   sheet = await upload(page, 'fitdays.csv', FITDAYS);
   await expect(sheet).toContainText('Замеры Fitdays+');
   await sheet.getByRole('button', { name: 'Загрузить 2' }).click();
+  // The sheet closes once the write is on the device; the tile shows the values a moment earlier.
+  // The next upload opens a sheet of the same name, so wait for this one to go first.
+  await expect(sheet).toHaveCount(0);
   await expect(waistTile(page)).toContainText('84,5');
   await expect(page.locator('main .row', { hasText: 'Обхваты' })).toContainText('талия 84,5');
 
@@ -213,7 +216,7 @@ test('update from v1.0.2: the database gains body and sleep, workouts and check-
       await page.waitForFunction(() => window.__trainer?.store.state.loaded || document.querySelector('.diag'));
     }
     expect(await page.evaluate(() => window.__trainer.build)).toBe('new1');
-    expect(await page.evaluate(() => indexedDB.databases())).toEqual([{ name: 'trainer', version: 6 }]);
+    expect(await page.evaluate(() => indexedDB.databases())).toEqual([{ name: 'trainer', version: 7 }]);
     expect(await page.evaluate(() => ({ sets: window.__trainer.store.state.sets.size, metrics: window.__trainer.store.state.metrics.size }))).toEqual(before);
 
     await page.locator('.tabbar').getByRole('button', { name: 'Тело' }).click();
@@ -242,7 +245,7 @@ test('update from v1.0.2: the database gains body and sleep, workouts and check-
       await page.waitForFunction(() => window.__trainer?.store.state.loaded || document.querySelector('.diag'));
     }
     expect(await page.evaluate(() => window.__trainer.build)).toBe('bf41b45');
-    expect(await page.evaluate(() => indexedDB.databases())).toEqual([{ name: 'trainer', version: 6 }]);
+    expect(await page.evaluate(() => indexedDB.databases())).toEqual([{ name: 'trainer', version: 7 }]);
     expect(await page.evaluate(() => ({ sets: window.__trainer.store.state.sets.size, metrics: window.__trainer.store.state.metrics.size }))).toEqual(before);
     pages.publish(APP, 'new2');
     for (let i = 0; i < 5 && !(await page.evaluate(() => window.__trainer?.build === 'new2')); i++) {

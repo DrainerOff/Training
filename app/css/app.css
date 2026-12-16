@@ -3094,3 +3094,402 @@ textarea.nutr-instr {
     display: none;
   }
 }
+/* food diary (Питание → «+ Еда», the picker, the amount sheet, the diary day) */
+/* «+ Еда» floats above the tab bar; the content scrolls past it. */
+.food-space {
+  padding-bottom: 76px;
+}
+.food-add {
+  position: fixed;
+  right: 16px;
+  bottom: calc(var(--chrome-h, 0px) + 14px);
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 52px;
+  padding: 0 20px 0 16px;
+  border-radius: 26px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 17px;
+  font-weight: 700;
+  box-shadow: 0 8px 24px -8px rgba(0, 0, 0, 0.45);
+  transition: bottom 0.2s ease-out;
+}
+/* a toast (2 lines at most) takes the button's place for 5 s: the button moves above it */
+.shell:has(> .toast) .food-add {
+  bottom: calc(var(--chrome-h, 0px) + 84px);
+}
+.food-add svg {
+  width: 22px;
+  height: 22px;
+  stroke-width: 2.6;
+}
+.food-add:active {
+  filter: brightness(0.92);
+}
+/* the today block: calories and protein as bars, the entries of the day */
+.food-today {
+  margin-bottom: 20px;
+}
+.food-today__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  width: 100%;
+  min-height: 36px;
+  text-align: left;
+}
+.food-bar {
+  margin-top: 12px;
+}
+.food-bar__top {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 2px 8px;
+}
+.food-bar__top .phase__label {
+  margin: 0;
+}
+.food-bar__goal {
+  font-size: 13px;
+  color: var(--steel);
+}
+.food-bar__value {
+  font-size: 40px;
+  font-weight: 800;
+  line-height: 1.05;
+  letter-spacing: -0.03em;
+}
+.food-bar__value small {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--steel);
+}
+.food-bar__rail {
+  height: 10px;
+  margin-top: 6px;
+  border-radius: 5px;
+  background: var(--fill-strong);
+  overflow: hidden;
+}
+.food-bar__rail span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+.food-today__small {
+  margin-top: 10px;
+  font-size: 14px;
+  color: var(--steel);
+}
+.food-other {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border-left: 3px solid var(--caution);
+  background: var(--fill);
+  font-size: 14px;
+}
+.food-other .btn {
+  margin-top: 8px;
+}
+.food-time {
+  color: var(--steel);
+  font-weight: 500;
+}
+.food-entries .body-value {
+  font-size: 16px;
+}
+.food-status-btn {
+  margin-top: 12px;
+}
+/* The picker stays open for the next dish, and a toast («Добавлено · Отменить») would cover a row or
+   a button of a food sheet for 5 s: taps on its text go through (only «Отменить» is the toast's own). */
+.shell:has(.food-picker, .food-config, .food-day) .toast {
+  pointer-events: none;
+}
+.shell:has(.food-picker, .food-config, .food-day) .toast button {
+  pointer-events: auto;
+}
+/* the picker */
+.food-search {
+  position: sticky;
+  top: -12px; /* the body's top padding: sticky counts from inside it */
+  z-index: 1;
+  margin: -12px -16px 0;
+  padding: 12px 16px 8px;
+  background: var(--sheet);
+}
+.food-empty {
+  text-align: center;
+  padding: 16px 8px;
+}
+.food-empty h3 {
+  font-size: 18px;
+  margin-bottom: 6px;
+}
+.food-empty .btn-stack,
+.food-empty .btn {
+  margin-top: 14px;
+}
+.food-pick {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--hairline);
+}
+.rows > li.food-pick:last-child,
+.food-place__rows > li:last-child {
+  border-bottom: 0;
+}
+.food-pick .row {
+  flex: 1;
+  min-width: 0;
+  border-bottom: 0;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.food-pick__more {
+  margin-right: -10px;
+  color: var(--steel);
+}
+.food-place__count {
+  font-size: 14px;
+  color: var(--steel);
+  white-space: nowrap;
+}
+.food-place__rows {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 12px;
+}
+.food-place:not(:last-child) .food-place__rows {
+  border-bottom: 1px solid var(--hairline);
+}
+.rows > li.food-place:last-child > .row[aria-expanded='true'] {
+  border-bottom: 1px solid var(--hairline);
+}
+/* the amount sheet */
+.food-many[aria-pressed='true']::before {
+  content: '✓';
+}
+.food-group button[disabled] {
+  opacity: 0.4;
+}
+.food-opt {
+  font-size: 12px;
+  font-weight: 500;
+  opacity: 0.75;
+}
+.food-eaten {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+  padding-left: 10px;
+  border-left: 2px solid var(--hairline);
+}
+.food-eaten__name {
+  font-size: 13px;
+  color: var(--steel);
+}
+.food-own {
+  margin-top: 8px;
+}
+.food-total {
+  margin: 14px 0 4px;
+  font-size: 17px;
+  font-weight: 700;
+}
+.food-presets {
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+.food-remove {
+  margin-top: 16px;
+}
+/* one diary day */
+.food-day__status {
+  font-size: 14px;
+  color: var(--steel);
+}
+.food-day__total {
+  margin: 4px 0 12px;
+  font-size: 17px;
+  font-weight: 700;
+}
+.food-day__actions {
+  margin-top: 14px;
+}
+.food-recalc__day {
+  margin: 12px 0;
+  font-weight: 700;
+}
+.food-day .food-status-btn {
+  margin-top: 0;
+}
+
+/* food catalog («Питание → Каталог еды», ui/catalog.js) */
+.food-cat__summary {
+  font-size: 14px;
+  margin: -4px 0 10px;
+}
+.food-cat__actions {
+  margin-bottom: 10px;
+}
+.food-cat__search .input {
+  -webkit-appearance: none;
+  appearance: none;
+}
+.food-cat__toggles {
+  margin-top: 10px;
+}
+.food-cat__toggles > * {
+  flex: none;
+}
+.food-cat__none {
+  padding: 0 14px;
+  font-size: 14px;
+}
+.food-cat__note {
+  padding: 0 14px;
+}
+.food-cat__place .row__title,
+.food-cat__item .row__title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.food-cat__item .row__sub {
+  overflow-wrap: anywhere;
+}
+.food-cat__count {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--steel);
+  font-weight: 600;
+}
+.food-cat__chev {
+  display: inline-grid;
+  place-items: center;
+  color: var(--ghost);
+  transform: rotate(180deg);
+  transition: transform 0.15s ease-out;
+}
+.food-cat__chev svg {
+  width: 16px;
+  height: 16px;
+}
+.food-cat__chev--open {
+  transform: rotate(270deg);
+}
+/* a place opened in place: its items indented under the place row */
+.food-cat__items {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 12px;
+  border-bottom: 1px solid var(--hairline);
+}
+.rows > li:last-child > .food-cat__items {
+  border-bottom: 0;
+}
+.food-cat__items .row {
+  min-height: 52px;
+}
+.food-cat__add-here {
+  display: block;
+  font-size: 14px;
+}
+.food-cat__empty p {
+  margin-top: 8px;
+}
+.food-cat__empty-actions {
+  margin: 18px auto 0;
+  max-width: 320px;
+}
+.food-cat__flag {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--steel);
+  margin-bottom: 8px;
+}
+.food-cat__facts {
+  margin: 0;
+  display: grid;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: var(--cell);
+}
+.food-cat__facts > div {
+  display: grid;
+  grid-template-columns: minmax(84px, 34%) 1fr;
+  gap: 10px;
+  align-items: baseline;
+}
+.food-cat__facts dt {
+  font-size: 13px;
+  color: var(--steel);
+}
+.food-cat__facts dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.food-cat__id {
+  overflow-wrap: anywhere;
+}
+.food-cat__nums {
+  margin-top: 14px;
+}
+.food-cat__more {
+  display: block;
+  margin-top: 6px;
+}
+textarea.food-cat__json,
+textarea.food-cat__csv {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
+}
+textarea.food-cat__csv {
+  margin-top: 10px;
+  min-height: 110px;
+}
+.food-cat__new {
+  overflow-wrap: anywhere;
+}
+.food-cat__changed-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+}
+.food-cat__changed-head .sheet__label {
+  margin: 0;
+}
+.food-cat__changed-head .link {
+  flex: none;
+  font-size: 14px;
+}
+.food-cat__changed-head + .food-cat__changed {
+  margin-top: 4px;
+}
+.food-cat__changed .nutr-check span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.food-cat__all-errors {
+  padding: 4px 0;
+  font-size: 14px;
+}

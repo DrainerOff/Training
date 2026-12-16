@@ -1,7 +1,8 @@
 // «Питание»: calories and macros per accounting day — today against the goals of the phase, the week
 // with its coverage, the history with corrections, goals with their history, a paste from ChatGPT,
-// old days from a table. Totals only: no foods, meals, barcodes or photos. Numbers say what they are
-// based on; the tone is informative, never a verdict.
+// old days from a table. A day is its totals; foods exist only in the food diary (ui/food.js: «+ Еда»,
+// the catalog), whose sum is one more source of a day's totals. No barcodes or photos. Numbers say what
+// they are based on; the tone is informative, never a verdict.
 
 import { html, useState, app, openSheet, Sheet, Seg, Toggle, confirmSheet, copyText, local } from './core.js';
 import { fmtDay, fmtDayWeekday, fmtNum, plural, isoDate, keepUnits } from '../lib/util.js';
@@ -11,6 +12,8 @@ import {
   dayLine, goalsOn, goalsFromSameMode, targets, against, percent, fmtTarget, summarize, weekStart, coverageText,
   parseNutritionText, parseNutritionCsv, planNutritionImport, applyExternal, ACTION_TEXT,
 } from '../lib/nutrition.js';
+import { liveItems } from '../lib/food.js';
+import { FoodToday, FoodAddButton, openDiaryDay, diaryOn } from './food.js';
 
 export const dayStartHour = () => {
   const h = Number(app.store.state.kv.nutritionDayStart);
@@ -34,10 +37,17 @@ export function Nutrition() {
   const replaced = records.filter((r) => !r.deleted && r.prev && r.date >= addDays(today, -60)).sort((a, b) => b.date.localeCompare(a.date));
   const history = records.filter((r) => !r.deleted).sort((a, b) => b.date.localeCompare(a.date));
   const [more, setMore] = useState(false);
+  // An empty catalog and nothing eaten today: «Питание» as before the diary, plus «+ Еда».
+  const foods = liveItems(st.foodItems).length;
+  const diary = diaryOn(today);
+  const conflicts = app.store.diaryConflicts();
+  // A diary day opens its own sheet (the entries, close / open, «Итог дня вручную»).
+  const openDate = (date) => (app.store.foodEntries(date).length ? openDiaryDay(date) : openDay(date));
 
-  return html`<div class="nutr">
+  return html`<div class="nutr food-space">
+    ${conflicts.map((c) => html`<${ConflictNotice} key=${c.date} c=${c} />`)}
     ${replaced.map((r) => html`<${ReplacedNotice} rec=${r} />`)}
-    <${TodayCard} date=${today} day=${day} goal=${goal} />
+    ${diary ? html`<${FoodToday} date=${today} goal=${goal} />` : html`<${TodayCard} date=${today} day=${day} goal=${goal} />`}
     <div class="btn-row nutr-actions">
       <button type="button" class="btn" onClick=${() => openPaste()}>Вставить из ChatGPT</button>
       <button type="button" class="btn" onClick=${() => openDay(day ? day.date : today)}>${day ? 'Изменить день' : 'Записать день'}</button>
@@ -48,17 +58,22 @@ export function Nutrition() {
     <h2 class="section-title">Дни</h2>
     ${history.length
       ? html`<ul class="rows" aria-label="Питание по дням">
-          ${(more ? history : history.slice(0, 14)).map((r) => html`<li><button type="button" class="row" onClick=${() => openDay(r.date)}>
+          ${(more ? history : history.slice(0, 14)).map((r) => html`<li><button type="button" class="row" onClick=${() => openDate(r.date)}>
             <span class="row__title">${fmtDayWeekday(r.date)}</span>
             <span class="num body-value">${fmtAmount(r, 'kcal')} ккал</span>
             <span class="row__sub">${dayLine(r).replace(/^[^·]+· /, '')} · ${SOURCE[r.source] || r.source} · ${STATUS[r.status]}${r.approx || r.ranges ? ' · приблизительно' : ''}</span>
           </button></li>`)}
         </ul>
         ${history.length > 14 && !more ? html`<button type="button" class="btn btn--block nutr-more" onClick=${() => setMore(true)}>Показать все (${history.length})</button>` : null}`
-      : html`<p class="muted nutr-empty">Дней пока нет. Запишите итог дня вручную, вставьте блок из ChatGPT или загрузите старые дни таблицей.</p>`}
+      : html`<p class="muted nutr-empty">Дней пока нет. Запишите итог дня вручную, добавьте еду из каталога, вставьте блок из ChatGPT или загрузите старые дни таблицей.</p>`}
 
     <h2 class="section-title">Загрузка и ChatGPT</h2>
     <ul class="rows">
+      <li><button type="button" class="row" onClick=${() => app.ui.go({ view: { type: 'food-catalog' } })}>
+        <span class="row__title">Каталог еды</span>
+        <span class="body-value">${foods || ''}</span>
+        <span class="row__sub">${foods ? 'места, блюда и напитки с КБЖУ: правка, архив, импорт CSV' : 'пусто: блюда с КБЖУ можно добавить по одному или загрузить таблицей CSV'}</span>
+      </button></li>
       <li><button type="button" class="row" onClick=${() => openImport()}>
         <span class="row__title">Загрузить старые дни</span><span></span>
         <span class="row__sub">таблица CSV или список дней: сначала предпросмотр, ничего не складывается и не придумывается</span>
@@ -73,6 +88,7 @@ export function Nutrition() {
         <span class="row__sub">после полуночи день не меняется, пока вы не легли спать</span>
       </button></li>
     </ul>
+    <${FoodAddButton} />
   </div>`;
 }
 
@@ -116,14 +132,37 @@ function MacroCell({ f, day, t, rest }) {
   </div>`;
 }
 
+// Values entered by hand that another source replaced: «Вернуть мои» or keep the new ones.
+const REPLACED_BY = {
+  chatgpt: ['запись из ChatGPT заменила ваши значения', 'Оставить ChatGPT'],
+  diary: ['дневник заменил ваши значения', 'Оставить дневник'],
+  import: ['загрузка заменила ваши значения', 'Оставить загрузку'],
+};
+
 function ReplacedNotice({ rec }) {
   const p = rec.prev;
+  const [title, keep] = REPLACED_BY[rec.source] || REPLACED_BY.chatgpt;
   return html`<section class="notice notice--caution" role="status" aria-label=${`Замена ручной записи, ${fmtDay(rec.date)}`}>
-    <h3>${fmtDay(rec.date)}: запись из ChatGPT заменила ваши значения</h3>
+    <h3>${fmtDay(rec.date)}: ${title}</h3>
     <p>Сейчас: ${dayLine(rec)}. Было вручную: ${dayLine(p)}.</p>
     <div class="btn-row">
       <button type="button" class="btn" onClick=${() => app.store.revertNutrition(rec.id).then(() => app.ui.toast('Вернули значения, введённые вручную'), fail)}>Вернуть мои</button>
-      <button type="button" class="btn" onClick=${() => app.store.keepNutrition(rec.id).catch(fail)}>Оставить ChatGPT</button>
+      <button type="button" class="btn" onClick=${() => app.store.keepNutrition(rec.id).catch(fail)}>${keep}</button>
+    </div>
+  </section>`;
+}
+
+// A day whose record from another source (by hand, ChatGPT, a table) differs from the diary sum: the
+// diary never replaces it silently. «Оставить запись» is not asked again until the diary changes.
+function ConflictNotice({ c }) {
+  const src = SOURCE[c.record.source] || c.record.source;
+  return html`<section class="notice notice--caution" role="status" aria-label=${`Две суммы, ${fmtDay(c.date)}`}>
+    <h3>${fmtDay(c.date)}: две суммы</h3>
+    <p>Дневник: ${dayLine(c.diary)}.</p>
+    <p>Запись (${src}): ${dayLine(c.record)}.</p>
+    <div class="btn-row">
+      <button type="button" class="btn" onClick=${() => app.store.takeDiaryDay(c.date).then(() => app.ui.toast(`${fmtDay(c.date)}: итог из дневника`), fail)}>Взять из дневника</button>
+      <button type="button" class="btn" onClick=${() => app.store.keepDayRecord(c.date).catch(fail)}>Оставить запись</button>
     </div>
   </section>`;
 }

@@ -56,7 +56,7 @@ test('API 4 → the current Apps Script on the same sheet: every existing row st
   assert.equal(table(gas, 'App_Phases'), null);
 
   gas.redeploy();
-  assert.equal(gas.post({ action: 'ping', token }).api, 6);
+  assert.equal(gas.post({ action: 'ping', token }).api, 7);
   const v11 = await newPhone(gas, token);
   await v11.sync.syncNow();
   assert.equal(v11.sync.status.state, 'idle');

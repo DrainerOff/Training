@@ -23,7 +23,12 @@
 // Calories and macros per accounting day (App_Nutrition, one row per date) and goals per phase
 // (App_NutritionGoals). ChatGPT appends rows to App_NutritionInbox; each sync (or the menu) takes
 // them in by the app's rules (js/lib/nutrition.js) and writes the outcome next to each row.
-var API_VERSION = 6;
+// 7: food diary: the catalog of dishes, drinks and products (App_FoodCatalog; its columns are in the
+// order of the owner's CSV, so a CSV can be pasted under the header) and what was eaten (App_FoodLog).
+// A day summed from the diary is a nutrition record with source 'diary'. ChatGPT appends dishes to
+// App_FoodInbox; each sync (or the menu) takes them into the catalog by the app's rules
+// (js/lib/food.js). A pasted block gets its versions with one write per column (onEdit).
+var API_VERSION = 7;
 var MAX_RECORDS = 2000;
 var MAX_TEXT = 2000;
 var MAX_BODY = 5 * 1024 * 1024; // a year of workouts is well under 1 MB
@@ -239,7 +244,71 @@ var SCHEMA = {
       ['_srv', '_srv', 'ms'],
     ],
   },
+  // One dish, drink or product of the food diary. The columns up to `archived` are the header of the
+  // owner's CSV, in its order: a CSV pasted under the header gets updated_at / _srv from onEdit and
+  // reaches the phones, read in the app's words (foodWords_: «напиток», «мл», «на 100», «да»…).
+  // Values are per portion, or per 100 ml / 100 g (per = 100). options: JSON of
+  // the configurator (groups of options and presets). `paste`: the number cells are plain text like
+  // the words and ids, so a pasted «18.4» stays a number and never turns into a date.
+  foodItems: {
+    sheet: 'App_FoodCatalog',
+    paste: true,
+    cols: [
+      ['id', 'id', 'key'],
+      ['name', 'name', 'text'],
+      ['place', 'place', 'text'],
+      ['kind', 'kind', 'key'],
+      ['unit', 'unit', 'key'],
+      ['portion', 'portion', 'num'],
+      ['per', 'per', 'key'],
+      ['kcal', 'kcal', 'num'],
+      ['protein', 'protein', 'num'],
+      ['fat', 'fat', 'num'],
+      ['carbs', 'carbs', 'num'],
+      ['defaultQty', 'defaultQty', 'num'],
+      ['options', 'options', 'doc'],
+      ['source', 'source', 'key'],
+      ['confidence', 'confidence', 'key'],
+      ['note', 'note', 'text'],
+      ['tags', 'tags', 'text'],
+      ['archived', 'archived', 'bool'],
+      ['updated_at', 'updatedAt', 'ms'],
+      ['deleted', 'deleted', 'bool'],
+      ['_srv', '_srv', 'ms'],
+    ],
+  },
+  // One eaten thing: the accounting date, the local time, and a snapshot of the catalog element
+  // (name, place, unit) and of the totals of this entry, so the sheet reads without the catalog.
+  // opts: what was chosen in the configurator and how much was eaten (JSON).
+  foodLog: {
+    sheet: 'App_FoodLog',
+    cols: [
+      ['date', 'date', 'date'],
+      ['time', 'time', 'text'],
+      ['place', 'place', 'text'],
+      ['name', 'name', 'text'],
+      ['qty', 'qty', 'num'],
+      ['unit', 'unit', 'text'],
+      ['kcal', 'kcal', 'num'],
+      ['protein_g', 'protein', 'num'],
+      ['fat_g', 'fat', 'num'],
+      ['carbs_g', 'carbs', 'num'],
+      ['opts', 'opts', 'doc'],
+      ['item_id', 'itemId', 'key'],
+      ['at', 'at', 'ms'],
+      ['id', 'id', 'key'],
+      ['updated_at', 'updatedAt', 'ms'],
+      ['deleted', 'deleted', 'bool'],
+      ['_srv', '_srv', 'ms'],
+    ],
+  },
 };
+var FOOD_KINDS = { dish: true, drink: true, snack: true, sauce: true, side: true, home: true, set: true };
+var FOOD_UNITS = { portion: true, ml: true, g: true, pcs: true };
+var FOOD_PER = { portion: true, '100': true };
+var FOOD_SOURCES = { restaurant: true, chain: true, label: true, estimate: true, chatgpt: true, manual: true };
+var FOOD_CONFIDENCE = { high: true, medium: true, low: true };
+var FOOD_MACROS = ['protein', 'fat', 'carbs'];
 var PHASE_MODES = { bulk: true, cut: true, maintain: true };
 var BODY_KINDS = {
   weight: [20, 300], fat: [2, 70], waist: [10, 250], chest: [10, 250], shoulders: [10, 250], neck: [10, 250],
@@ -247,7 +316,7 @@ var BODY_KINDS = {
   calf_l: [10, 250], calf_r: [10, 250], head: [10, 250],
 };
 var STAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?[+-]\d{2}:\d{2}$/;
-var ENTITIES = ['sessions', 'sets', 'metrics', 'records', 'exercises', 'body', 'sleep', 'phases', 'nutrition', 'nutritionGoals'];
+var ENTITIES = ['sessions', 'sets', 'metrics', 'records', 'exercises', 'body', 'sleep', 'phases', 'nutrition', 'nutritionGoals', 'foodItems', 'foodLog'];
 
 var PROGRAM_SHEET = 'App_Program';
 var PROGRAM_COLS = ['day', 'day_title', 'order', 'exercise', 'alternatives', 'category', 'step', 'w1', 'w2', 'w3', 'note', 'slot_id', 'keys'];
@@ -346,6 +415,7 @@ function sync_(req) {
     var touched = false;
     var tables = {};
     var inbox = null;
+    var foodInbox = null;
 
     ENTITIES.forEach(function (entity) {
       var table = readTable_(entity);
@@ -405,6 +475,7 @@ function sync_(req) {
       // ChatGPT's rows, after this phone's pushes (they are older: the phone made them before this
       // sync) and before the pull (so this phone gets the result now).
       if (entity === 'nutrition') inbox = processInbox_(table, function () { return srv++; }, Date.now());
+      if (entity === 'foodItems') foodInbox = processFoodInbox_(table, function () { return srv++; }, Date.now());
       writeTable_(table);
     });
     props.setProperty('LAST_SRV', String(srv));
@@ -441,7 +512,7 @@ function sync_(req) {
 
     if (touched) rebuildSummary_(tables.sets, tables.sessions);
     SpreadsheetApp.flush();
-    return { ok: true, api: API_VERSION, entities: ENTITIES, ack: ack, rejected: rejected, pull: pull, cursor: cursor, programUpdatedAt: programUpdatedAt, ingest: ingestSeen_(), inbox: inbox, serverTime: Date.now() };
+    return { ok: true, api: API_VERSION, entities: ENTITIES, ack: ack, rejected: rejected, pull: pull, cursor: cursor, programUpdatedAt: programUpdatedAt, ingest: ingestSeen_(), inbox: inbox, foodInbox: foodInbox, serverTime: Date.now() };
   } finally {
     lock.releaseLock();
   }
@@ -650,7 +721,8 @@ var NUTRITION_INBOX_FIELD = { kcal: 'kcal', protein: 'protein_g', fat: 'fat_g', 
 var NUTRITION_LIMITS = { kcal: 15000, protein: 1000, fat: 1000, carbs: 2000 };
 var NUTRITION_LABEL = { kcal: 'калории', protein: 'белки', fat: 'жиры', carbs: 'углеводы' };
 var NUTRITION_STATUS = { final: true, draft: true };
-var NUTRITION_SOURCES = { manual: true, chatgpt: true, 'import': true };
+// diary (API 7): the sum of the food diary of that day.
+var NUTRITION_SOURCES = { manual: true, chatgpt: true, 'import': true, diary: true };
 var NUTRITION_INBOX_MAX = 500;
 var NUTRITION_ACTION = {
   create: 'создан',
@@ -904,6 +976,298 @@ function processNutritionInbox() {
   }
 }
 
+// ---------------------------------------------------------------------------- food inbox (ChatGPT)
+
+// ChatGPT only appends rows to App_FoodInbox: name, place, unit, portion, per, kcal, protein_g, fat_g,
+// carbs_g, comment, written_at. It never writes App_FoodCatalog: ids, versions, _srv and the rules
+// below are this script's job. Each row is taken once; the outcome goes into result / processed_at.
+// The rules are the app's (js/lib/food.js normalizeFoodInbox / applyFoodInbox / inboxId), line for line:
+//  1. a name is required; place '' → «Дом», unit '' → portion, per '' → portion (100 only for ml / g);
+//  2. kcal and the three macros are required, and 4P + 9F + 4C agrees with kcal within 15 %;
+//  3. a live element (archived ones too) with the same name and place (normText) is updated, never
+//     duplicated: its id, kind, options, tags and defaultQty stay;
+//  4. otherwise a new element «h_<slug of the name>_<6 hex of fnv1a(name|place)>», kind home.
+var FOOD_INBOX_SHEET = 'App_FoodInbox';
+var FOOD_INBOX_COLS = ['name', 'place', 'unit', 'portion', 'per', 'kcal', 'protein_g', 'fat_g', 'carbs_g', 'comment', 'written_at', 'result', 'processed_at'];
+var FOOD_INBOX_MAX = 500;
+var FOOD_HOME = 'Дом';
+var FOOD_LIMITS = { portion: 5000, kcal: 5000, protein: 500, fat: 500, carbs: 500 };
+var FOOD_UNIT_WORDS = {
+  portion: 'portion', 'порция': 'portion', 'порции': 'portion', 'порц': 'portion', 'порц.': 'portion',
+  ml: 'ml', 'мл': 'ml', g: 'g', 'г': 'g', 'гр': 'g', 'гр.': 'g', pcs: 'pcs', pc: 'pcs', 'шт': 'pcs', 'шт.': 'pcs',
+};
+var FOOD_ACTION = { create: 'создан', update: 'обновлён', same: 'без изменений' };
+// What an inbox row sets on an element it updates; everything else of the element stays.
+var FOOD_INBOX_KEYS = ['name', 'place', 'unit', 'portion', 'per', 'kcal', 'protein', 'fat', 'carbs', 'note', 'source', 'confidence', 'archived'];
+var FOOD_INBOX_NUMBERS = { portion: true, kcal: true, protein: true, fat: true, carbs: true };
+// Letters and digits of any script, as the app's /[^\p{L}\p{N}]+/gu. Built at run time: a runtime
+// without Unicode property escapes still loads the script and keeps Latin and Cyrillic.
+var FOOD_NOT_WORD_RE = (function () {
+  try {
+    return new RegExp('[^\\p{L}\\p{N}]+', 'gu');
+  } catch (e) {
+    return /[^a-z0-9а-яё]+/g;
+  }
+})();
+
+function foodText_(v) {
+  return String(v == null ? '' : v).trim();
+}
+
+// For search and duplicates: lower case, ё → е, quotes dropped, every run of other characters → one space.
+function normText_(s) {
+  return String(s == null ? '' : s).toLowerCase().replace(/ё/g, 'е').replace(/[«»"']/g, '').replace(FOOD_NOT_WORD_RE, ' ').trim();
+}
+
+function foodKey_(name, place) {
+  return normText_(name) + '|' + normText_(place);
+}
+
+// 'h_' + the name in Latin letters (≤ 40) + '_' + 6 hex of the name and place: the same dish from the
+// same place always gets the same id.
+function foodInboxId_(name, place) {
+  return 'h_' + slugify_(name).replace(/-/g, '_').slice(0, 40) + '_' + fnv1a_(foodKey_(name, place)).slice(0, 6);
+}
+
+// '12,5' / ' 12.5 ' / 12.5 → 12.5; '' / '-' / null → null; anything else → NaN.
+function foodNumber_(raw) {
+  if (raw == null) return null;
+  if (typeof raw === 'number') return isFinite(raw) ? raw : NaN;
+  var s = String(raw).replace(/[\s ]+/g, '');
+  if (!s || s === '-' || s === '—' || s === '–') return null;
+  if (!/^[-+]?(\d+([.,]\d*)?|[.,]\d+)$/.test(s)) return NaN;
+  return Number(s.replace(',', '.'));
+}
+
+function foodUnit_(raw) {
+  var s = foodText_(raw).toLowerCase();
+  return s ? FOOD_UNIT_WORDS[s] || null : 'portion';
+}
+
+// 'portion' | '100' («100», «100г», «100 мл», «на 100», «на 100 г»); null for anything else.
+function foodPer_(raw) {
+  var s = foodText_(raw).toLowerCase().replace(/\s+/g, ' ');
+  if (!s || /^(portion|порция|порц\.?|на порцию)$/.test(s)) return 'portion';
+  if (/^(на ?)?100 ?(г|гр|g|мл|ml)?\.?$/.test(s)) return '100';
+  return null;
+}
+
+// A row of App_FoodCatalog in the app's words, the way the app's CSV import reads it (mirrors
+// js/lib/food.js normalizeItem: KIND_LABEL, the unit aliases, parsePer, SOURCE_LABEL,
+// CONFIDENCE_LABEL and yes() for archived). So rows pasted into the sheet reach the phones as the
+// app's own: «напиток» → drink, «мл» → ml, «на 100» → 100, «этикетка» → label, «да» → archived.
+// An empty cell gets the app's default; a word the app does not know either stays as written.
+var FOOD_KIND_WORDS = { 'блюдо': 'dish', 'напиток': 'drink', 'перекус': 'snack', 'соус': 'sauce', 'гарнир': 'side', 'домашнее': 'home', 'набор': 'set' };
+var FOOD_SOURCE_WORDS = { 'ресторан': 'restaurant', 'официальная таблица сети': 'chain', 'этикетка': 'label', 'оценка по составу': 'estimate', 'chatgpt': 'chatgpt', 'вручную': 'manual' };
+var FOOD_CONFIDENCE_WORDS = { 'высокая': 'high', 'средняя': 'medium', 'низкая': 'low' };
+
+function foodOwn_(map, key) {
+  return Object.prototype.hasOwnProperty.call(map, key);
+}
+
+// A key (dish), its Russian word (блюдо) in any case, '' → the default; anything else as it was.
+function foodWord_(raw, keys, words, dflt) {
+  var s = foodText_(raw).toLowerCase();
+  if (!s) return dflt;
+  if (foodOwn_(keys, s)) return s;
+  return foodOwn_(words, s) ? words[s] : raw;
+}
+
+// archived: TRUE / true / 1 / a checkbox, and «да», «yes», «в архиве», «архив» in any case (the app's yes()).
+function foodYes_(raw) {
+  if (raw === true || raw === false) return raw;
+  return /^(да|yes|true|1|y|в архиве|архив)/.test(foodText_(raw).toLowerCase());
+}
+
+// rec: a catalog element read by fromRow_; archived: its cell as it is in the sheet.
+function foodWords_(rec, archived) {
+  rec.kind = foodWord_(rec.kind, FOOD_KINDS, FOOD_KIND_WORDS, 'dish');
+  rec.unit = foodWord_(rec.unit, {}, FOOD_UNIT_WORDS, 'portion');
+  rec.per = foodPer_(rec.per) || rec.per;
+  rec.source = foodWord_(rec.source, FOOD_SOURCES, FOOD_SOURCE_WORDS, 'manual');
+  rec.confidence = foodWord_(rec.confidence, FOOD_CONFIDENCE, FOOD_CONFIDENCE_WORDS, 'medium');
+  rec.archived = foodYes_(archived);
+  return rec;
+}
+
+// One inbox row { name, place, unit, portion, per, kcal, protein_g, fat_g, carbs_g, comment } →
+// { ok: true, entry } or { ok: false, errors }.
+function normalizeFoodInbox_(input) {
+  var errors = [];
+  var name = foodText_(input.name);
+  if (!name) errors.push('название: нет значения');
+  else if (name.length > 120) errors.push('название: длиннее 120 символов');
+  var place = foodText_(input.place) || FOOD_HOME;
+  if (place.length > 60) errors.push('место: длиннее 60 символов');
+  var unit = foodUnit_(input.unit);
+  if (!unit) errors.push('единица: portion, ml, g или pcs');
+  var per = foodPer_(input.per);
+  if (!per) errors.push('на: portion или 100');
+  else if (per === '100' && unit && unit !== 'ml' && unit !== 'g') errors.push('на 100: только для ml или g');
+  var num = function (raw, label, max, required) {
+    var v = foodNumber_(raw);
+    if (v === null) {
+      if (required) errors.push(label + ': нет значения');
+      return null;
+    }
+    if (isNaN(v)) errors.push(label + ': не число');
+    else if (v < 0 || v > max) errors.push(label + ': вне диапазона 0–' + max);
+    else return v;
+    return undefined;
+  };
+  var portion = num(input.portion, 'порция', FOOD_LIMITS.portion, false);
+  var kcal = num(input.kcal, 'калории', FOOD_LIMITS.kcal, true);
+  var protein = num(input.protein_g, 'белки', FOOD_LIMITS.protein, true);
+  var fat = num(input.fat_g, 'жиры', FOOD_LIMITS.fat, true);
+  var carbs = num(input.carbs_g, 'углеводы', FOOD_LIMITS.carbs, true);
+  if ([kcal, protein, fat, carbs].every(function (v) { return typeof v === 'number'; })) {
+    var est = 4 * protein + 9 * fat + 4 * carbs;
+    var fits = kcal === 0 ? est <= 20 : Math.abs(est - kcal) <= 0.15 * kcal;
+    if (!fits) errors.push('ккал не сходятся с БЖУ (по БЖУ ≈' + Math.round(est) + ' ккал)');
+  }
+  if (errors.length) return { ok: false, errors: errors };
+  return { ok: true, entry: { name: name, place: place, unit: unit, portion: portion == null ? null : portion, per: per, kcal: kcal, protein: protein, fat: fat, carbs: carbs, note: foodText_(input.comment).slice(0, 300) } };
+}
+
+// The fields an inbox row sets, compared as the app's itemDiff does: numbers by value, archived as a
+// flag, the rest as trimmed text.
+function sameFood_(a, b) {
+  return FOOD_INBOX_KEYS.every(function (k) {
+    if (FOOD_INBOX_NUMBERS[k]) {
+      var x = foodNumber_(a[k]);
+      var y = foodNumber_(b[k]);
+      return x === y || (isNaN(x) && isNaN(y));
+    }
+    if (k === 'archived') return !!a[k] === !!b[k];
+    return foodText_(a[k]) === foodText_(b[k]);
+  });
+}
+
+// existing: the live element with the same name and place (archived ones too) or null; `taken(id)`:
+// the element that holds an id, or null. → { action: 'create' | 'update' | 'same', rec }.
+function applyFoodInbox_(existing, entry, at, taken) {
+  var values = { source: 'chatgpt', confidence: 'low', archived: false };
+  FOOD_INBOX_KEYS.forEach(function (k) { if (!(k in values)) values[k] = entry[k] == null ? null : entry[k]; });
+  values.note = foodText_(entry.note).slice(0, 300);
+  if (existing) {
+    if (sameFood_(existing, values)) return { action: 'same', rec: null };
+    var rec = {};
+    Object.keys(existing).forEach(function (k) { rec[k] = existing[k]; });
+    FOOD_INBOX_KEYS.forEach(function (k) { rec[k] = values[k]; });
+    rec.updatedAt = Math.max(at, (Number(existing.updatedAt) || 0) + 1);
+    return { action: 'update', rec: rec };
+  }
+  // The id of a deleted element is used again (it comes back); a live one with another name keeps
+  // its id and the new element gets the next free «_2», «_3»…
+  var base = foodInboxId_(entry.name, entry.place);
+  var id = base;
+  for (var n = 2; taken(id) && !taken(id).deleted; n++) id = base + '_' + n;
+  var old = taken(id);
+  var made = { id: id, kind: 'home', tags: '', defaultQty: null, options: null, deleted: false, updatedAt: Math.max(at, old ? (Number(old.updatedAt) || 0) + 1 : 0) };
+  FOOD_INBOX_KEYS.forEach(function (k) { made[k] = values[k]; });
+  return { action: 'create', rec: made };
+}
+
+// Takes the unprocessed rows of the inbox into `table` (App_FoodCatalog, read by readTable_), in the
+// order they were written, at most FOOD_INBOX_MAX a run. → { rows, create, update, same, rejected } or null.
+function processFoodInbox_(table, nextSrv, now) {
+  var sh = ss_().getSheetByName(FOOD_INBOX_SHEET);
+  if (!sh || sh.getLastRow() < 2) return null;
+  var lastCol = sh.getLastColumn();
+  var header = sh.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) { return String(h).trim().toLowerCase(); });
+  var col = {};
+  FOOD_INBOX_COLS.forEach(function (c) { col[c] = header.indexOf(c); });
+  if (col.name < 0 || col.result < 0 || col.processed_at < 0) return null;
+  var rows = sh.getRange(2, 1, sh.getLastRow() - 1, lastCol).getValues();
+  var byKey = {};
+  table.rows.forEach(function (row, i) {
+    var it = fromRow_('foodItems', row, table);
+    if (!it || it.deleted) return;
+    var k = foodKey_(it.name, it.place);
+    if (byKey[k] == null) byKey[k] = i;
+  });
+  var taken = function (id) {
+    return table.index[id] != null ? fromRow_('foodItems', table.rows[table.index[id]], table) : null;
+  };
+  var out = { rows: 0, create: 0, update: 0, same: 0, rejected: 0 };
+  var marks = [];
+  var stamp = new Date(now).toISOString();
+  for (var i = 0; i < rows.length && out.rows < FOOD_INBOX_MAX; i++) {
+    var r = rows[i];
+    if (String(r[col.processed_at] || '') !== '') continue;
+    var filled = FOOD_INBOX_COLS.slice(0, 10).some(function (c) { return col[c] >= 0 && String(r[col[c]]) !== ''; });
+    if (!filled) continue;
+    out.rows++;
+    var input = {};
+    FOOD_INBOX_COLS.slice(0, 10).forEach(function (c) { input[c] = col[c] >= 0 ? r[col[c]] : ''; });
+    var norm = normalizeFoodInbox_(input);
+    if (!norm.ok) {
+      out.rejected++;
+      marks.push([i, 'отклонён: ' + norm.errors.join('; ')]);
+      continue;
+    }
+    var key = foodKey_(norm.entry.name, norm.entry.place);
+    var at = byKey[key];
+    var res = applyFoodInbox_(at != null ? fromRow_('foodItems', table.rows[at], table) : null, norm.entry, now, taken);
+    out[res.action]++;
+    marks.push([i, FOOD_ACTION[res.action]]);
+    if (!res.rec) continue;
+    res.rec._srv = nextSrv();
+    var pos = table.index[res.rec.id];
+    if (pos != null) table.rows[pos] = toRow_('foodItems', res.rec, table, table.rows[pos]);
+    else {
+      pos = table.rows.length;
+      table.index[res.rec.id] = pos;
+      table.rows.push(toRow_('foodItems', res.rec, table, null));
+    }
+    table.changed[pos] = true;
+    byKey[key] = pos;
+  }
+  if (!marks.length) return null;
+  // Only the two outcome columns are written, one block each from the first row taken to the last
+  // (rows between keep what they had): ChatGPT's own cells stay as written.
+  var first = marks[0][0];
+  var span = marks[marks.length - 1][0] - first + 1;
+  var results = [];
+  var stamps = [];
+  for (var j = 0; j < span; j++) {
+    results.push([rows[first + j][col.result]]);
+    stamps.push([rows[first + j][col.processed_at]]);
+  }
+  marks.forEach(function (m) {
+    results[m[0] - first] = [m[1]];
+    stamps[m[0] - first] = [stamp];
+  });
+  sh.getRange(first + 2, col.result + 1, span, 1).setValues(results);
+  sh.getRange(first + 2, col.processed_at + 1, span, 1).setValues(stamps);
+  return out;
+}
+
+// Menu: take the dishes in now, without waiting for a phone to sync.
+function processFoodInbox() {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) {
+    notify_('Таблица занята синхронизацией. Попробуйте через минуту.');
+    return null;
+  }
+  try {
+    ensureSheets_();
+    var props = PropertiesService.getScriptProperties();
+    var srv = Math.max(Date.now(), Number(props.getProperty('LAST_SRV') || 0) + 1);
+    var table = readTable_('foodItems');
+    var res = processFoodInbox_(table, function () { return srv++; }, Date.now());
+    writeTable_(table);
+    props.setProperty('LAST_SRV', String(srv));
+    SpreadsheetApp.flush();
+    notify_(res
+      ? 'Еда из ChatGPT: строк ' + res.rows + '. Создано ' + res.create + ', обновлено ' + res.update + ', без изменений ' + res.same + ', отклонено ' + res.rejected + '. Подробности — в столбце result.'
+      : 'Новых строк в App_FoodInbox нет.');
+    return res;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 // Stage names come in English even on a Russian iPhone.
 function sleepStage_(v) {
   var s = String(v || '').trim().toLowerCase();
@@ -1055,6 +1419,14 @@ function ensureSheets_() {
     // Dates, ranges and words stay text; a date typed into an automatic cell would become a Date.
     ib.getRange(2, 1, Math.max(1, ib.getMaxRows() - 1), NUTRITION_INBOX_COLS.length).setNumberFormat('@');
   }
+  var fb = ss.getSheetByName(FOOD_INBOX_SHEET);
+  if (!fb) {
+    fb = ss.insertSheet(FOOD_INBOX_SHEET, ss.getSheets().length);
+    fb.getRange(1, 1, 1, FOOD_INBOX_COLS.length).setValues([FOOD_INBOX_COLS]);
+    fb.setFrozenRows(1);
+    // «18.4» or «100 мл» stay as written; the script reads them.
+    fb.getRange(2, 1, Math.max(1, fb.getMaxRows() - 1), FOOD_INBOX_COLS.length).setNumberFormat('@');
+  }
   var ps = ss.getSheetByName(PROGRAM_SHEET);
   if (!ps) {
     ps = ss.insertSheet(PROGRAM_SHEET, ss.getSheets().length);
@@ -1071,7 +1443,8 @@ function formatByHeader_(sh, entity, header, fromRow, numRows) {
     var pos = header.indexOf(c[0]);
     if (pos < 0) return;
     var t = c[2];
-    var fmt = t === 'ms' ? '0' : t === 'text' || t === 'date' || t === 'key' || t === 'json' || t === 'obj' ? '@' : null;
+    var text = t === 'text' || t === 'date' || t === 'key' || t === 'json' || t === 'obj' || t === 'doc' || (t === 'num' && SCHEMA[entity].paste);
+    var fmt = t === 'ms' ? '0' : text ? '@' : null;
     if (fmt) sh.getRange(fromRow, pos + 1, numRows, 1).setNumberFormat(fmt);
   });
 }
@@ -1150,6 +1523,7 @@ function toCell_(v, type) {
       return Number(v);
     case 'json':
     case 'obj':
+    case 'doc':
       return JSON.stringify(v);
     case 'text':
       var s = String(v);
@@ -1168,6 +1542,9 @@ function fromRow_(entity, row, table) {
   });
   if (!rec.id) return null;
   delete rec._srv;
+  // A pasted row of the catalog in the words the app's CSV import takes: the pull and the inbox see
+  // what the app would.
+  if (entity === 'foodItems') foodWords_(rec, table.map.archived >= 0 ? row[table.map.archived] : '');
   return rec;
 }
 
@@ -1197,6 +1574,7 @@ function fromCell_(v, type) {
         return [];
       }
     case 'obj':
+    case 'doc':
       if (!v) return null;
       try {
         var o = JSON.parse(v);
@@ -1257,9 +1635,10 @@ function sanitize_(entity, rec) {
     } else if (t === 'json') {
       out[f] = Array.isArray(v) ? v : [];
       if (JSON.stringify(out[f]).length > 45000) ok = false;
-    } else if (t === 'obj') {
+    } else if (t === 'obj' || t === 'doc') {
+      // doc: a bigger object (the options of a dish), up to what one cell holds (50 000 characters).
       out[f] = v && typeof v === 'object' && !Array.isArray(v) ? v : null;
-      if (out[f] && JSON.stringify(out[f]).length > 5000) ok = false;
+      if (out[f] && JSON.stringify(out[f]).length > (t === 'doc' ? 45000 : 5000)) ok = false;
     } else {
       out[f] = String(v).slice(0, MAX_TEXT);
     }
@@ -1293,6 +1672,25 @@ function sanitize_(entity, rec) {
   if (entity === 'nutritionGoals') {
     if (!out.phaseId || !out.from || out.id !== 'g:' + out.phaseId + ':' + out.from) ok = false;
     else if (out.carbsMode !== 'rest' && out.carbsMode !== 'explicit') ok = false;
+  }
+  // Bounds, not the app's every rule: what is refused stays queued on the phone. A deleted element
+  // or entry only needs to be what it is; its values are checked while it is live.
+  if (entity === 'foodItems') {
+    if (!FOOD_KINDS[out.kind] || !FOOD_UNITS[out.unit] || !FOOD_PER[out.per] || !FOOD_SOURCES[out.source] || !FOOD_CONFIDENCE[out.confidence]) ok = false;
+    else if (out.per === '100' && out.unit !== 'ml' && out.unit !== 'g') ok = false;
+    else if (!out.deleted) {
+      if (!String(out.name || '').trim() || out.kcal == null || out.kcal > 5000) ok = false;
+      else if (FOOD_MACROS.some(function (f) { return out[f] != null && out[f] > 500; })) ok = false;
+      else if ((out.portion != null && out.portion > 5000) || (out.defaultQty != null && out.defaultQty > 5000)) ok = false;
+    }
+  }
+  if (entity === 'foodLog') {
+    if (!out.date || !(out.at > 0) || !out.itemId) ok = false;
+    else if (!out.deleted) {
+      if (!(out.qty > 0 && out.qty <= 100000)) ok = false;
+      else if (out.kcal != null && out.kcal > 20000) ok = false;
+      else if (FOOD_MACROS.some(function (f) { return out[f] != null && out[f] > 2000; })) ok = false;
+    }
   }
   return ok ? out : null;
 }
@@ -1547,13 +1945,18 @@ function onEdit(e) {
     }
     var first = e.range.getRow();
     var n = e.range.getNumRows();
-    var versions = sh.getRange(first, hm.map.updatedAt + 1, n, 1).getValues();
+    // One read and one write per column for the whole block: a pasted CSV of hundreds of rows
+    // stays well inside the 30 s a simple trigger may run.
+    var versionCells = sh.getRange(first, hm.map.updatedAt + 1, n, 1);
+    var versions = versionCells.getValues();
+    var stamps = [];
     for (var i = 0; i < n; i++) {
       // Never lower the version: the phone's clock may run ahead of Google's.
-      var next = Math.max(Date.now(), (Number(versions[i][0]) || 0) + 1);
-      sh.getRange(first + i, hm.map.updatedAt + 1).setValue(next);
-      sh.getRange(first + i, hm.map._srv + 1).setValue(srv++);
+      versions[i] = [Math.max(Date.now(), (Number(versions[i][0]) || 0) + 1)];
+      stamps.push([srv++]);
     }
+    versionCells.setValues(versions);
+    sh.getRange(first, hm.map._srv + 1, n, 1).setValues(stamps);
     if (props) props.setProperty('LAST_SRV', String(srv));
   } finally {
     if (lock) lock.releaseLock();
@@ -1574,6 +1977,7 @@ function onOpen() {
     .addItem('Ключ для «Команд» iPhone', 'showIngestKey')
     .addItem('Сменить ключ для «Команд»', 'rotateIngestKey')
     .addItem('Принять питание из ChatGPT', 'processNutritionInbox')
+    .addItem('Принять еду из ChatGPT', 'processFoodInbox')
     .addToUi();
 }
 

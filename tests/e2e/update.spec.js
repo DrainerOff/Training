@@ -293,9 +293,14 @@ test('a phone stuck on «Загрузка…» with ea0febc gets the fix through
   await expect(page.locator('#boot')).toHaveText('Загрузка…');
   expect(await page.evaluate(() => window.__trainer)).toBeUndefined();
 
-  // The fix is published; the stuck page can't help, the old worker's update check does.
+  // The fix is published; the stuck page can't help, the old worker's update check does. That check
+  // runs on a navigation, and Chromium may skip one that comes seconds after the previous check (the
+  // reload above); on the phone the app is simply opened again, so the test opens it again too.
   pages.publish(APP, 'new1');
-  await page.reload();
+  for (let i = 0; i < 4 && (await workerBuild(page)) !== 'new1'; i++) {
+    await page.reload();
+    await expect.poll(() => workerBuild(page), { timeout: 8_000 }).toBe('new1').catch(() => {});
+  }
   await waitForWorker(page, 'new1');
   await page.reload();
   await booted(page); // poking IndexedDB before opening it gets past the stall

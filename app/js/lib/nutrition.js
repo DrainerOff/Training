@@ -1,7 +1,8 @@
-// Daily calories and macros: totals per accounting day, never foods or meals. Pure functions — no
-// storage, no DOM. One record per accounting date (id `n:YYYY-MM-DD`), entered by hand, pasted from
-// ChatGPT, imported, or written by ChatGPT into App_NutritionInbox and taken from there by Apps
-// Script (apps-script/Code.gs repeats normalizeEntry / entryRev / applyExternal line for line).
+// Daily calories and macros: totals per accounting day. Pure functions — no storage, no DOM. One
+// record per accounting date (id `n:YYYY-MM-DD`), entered by hand, pasted from ChatGPT, imported,
+// written by ChatGPT into App_NutritionInbox and taken from there by Apps Script (apps-script/Code.gs
+// repeats normalizeEntry / entryRev / applyExternal line for line), or summed from the food diary
+// (source 'diary', lib/food.js). Foods exist only in the diary; here a day is its totals.
 //
 // Honest numbers: only final days («итог подтверждён») go into averages; drafts are counted and
 // named, never averaged; a range stays a range (its middle is used in an average marked «≈»);
@@ -16,7 +17,7 @@ export const SHORT = { kcal: 'ккал', protein: 'Б', fat: 'Ж', carbs: 'У' }
 export const UNIT = { kcal: 'ккал', protein: 'г', fat: 'г', carbs: 'г' };
 export const LIMITS = { kcal: 15000, protein: 1000, fat: 1000, carbs: 2000 };
 export const STATUS = { final: 'итог подтверждён', draft: 'черновик' };
-export const SOURCE = { manual: 'вручную', chatgpt: 'ChatGPT', import: 'импорт' };
+export const SOURCE = { manual: 'вручную', chatgpt: 'ChatGPT', import: 'импорт', diary: 'дневник' };
 // Before this hour the accounting day is still yesterday (the owner may stay up until 4–7 a.m.).
 export const DAY_START_HOUR = 7;
 export const FIRST_DATE = '2015-01-01';

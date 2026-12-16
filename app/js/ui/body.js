@@ -14,6 +14,7 @@ import { PhaseCard, PhaseWeeks } from './phase.js';
 import { MODES, phaseOn, phaseReport, sortedPhases, targetBand, addDays } from '../lib/phase.js';
 import { derived } from './derive.js';
 import { Nutrition, openDay, nutritionToday, bodyTab, rememberBodyTab } from './nutrition.js';
+import { diaryOn, openPicker } from './food.js';
 
 const signed = (n, digits = 2) => `${n >= 0 ? '+' : '−'}${fmtNum(Math.abs(n), digits)}`;
 
@@ -28,7 +29,9 @@ export function Body() {
     return html`<main class="screen">
       <header class="topbar topbar--large">
         <h1>Питание</h1>
-        <button type="button" class="add-btn" aria-label="Записать итог дня" onClick=${() => openDay(nutritionToday())}><${Icon} name="plus" /></button>
+        ${diaryOn(nutritionToday())
+          ? html`<button type="button" class="add-btn" aria-label="Записать еду" onClick=${() => openPicker()}><${Icon} name="plus" /></button>`
+          : html`<button type="button" class="add-btn" aria-label="Записать итог дня" onClick=${() => openDay(nutritionToday())}><${Icon} name="plus" /></button>`}
       </header>
       <div class="body-seg">${seg}</div>
       <${Nutrition} />
