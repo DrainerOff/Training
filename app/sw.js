@@ -46,6 +46,7 @@ const SHELL = [
   './js/ui/bodyentry.js',
   './js/ui/phase.js',
   './js/ui/nutrition.js',
+  './js/ui/food.js',
   './js/ui/report.js',
   './js/ui/catalog.js',
   './js/ui/settings.js',
