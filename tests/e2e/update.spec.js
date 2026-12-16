@@ -294,12 +294,17 @@ test('a phone stuck on «Загрузка…» with ea0febc gets the fix through
   expect(await page.evaluate(() => window.__trainer)).toBeUndefined();
 
   // The fix is published; the stuck page can't help, the old worker's update check does. That check
-  // runs on a navigation, and Chromium may skip one that comes seconds after the previous check (the
-  // reload above); on the phone the app is simply opened again, so the test opens it again too.
+  // runs after a navigation, but when exactly differs between Chromium builds (the one in CI held it
+  // back for over 20 s). So the test waits for the new release's cache without sending the worker
+  // anything, and only if it is not there after 8 s asks for the same check the browser makes on its
+  // own (on the phone: the next opening, or the daily check). No second reload: the new worker
+  // reloads a page of this release itself, and a reload of ours would collide with it.
   pages.publish(APP, 'new1');
-  for (let i = 0; i < 4 && (await workerBuild(page)) !== 'new1'; i++) {
-    await page.reload();
-    await expect.poll(() => workerBuild(page), { timeout: 8_000 }).toBe('new1').catch(() => {});
+  await page.reload();
+  const fixCached = () => page.evaluate(async () => (await caches.keys()).includes('trainer-new1')).catch(() => false);
+  for (let i = 0; i < 3 && !(await fixCached()); i++) {
+    await expect.poll(fixCached, { timeout: 8_000 }).toBe(true).catch(() => {});
+    if (!(await fixCached())) await page.evaluate(() => navigator.serviceWorker.getRegistration().then((r) => r?.update())).catch(() => {});
   }
   await waitForWorker(page, 'new1');
   await page.reload();
