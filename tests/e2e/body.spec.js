@@ -93,6 +93,9 @@ test('import with a preview; re-import adds nothing; undo removes the whole impo
   sheet = await upload(page, 'fitdays.csv', FITDAYS);
   await expect(sheet).toContainText('Замеры Fitdays+');
   await sheet.getByRole('button', { name: 'Загрузить 2' }).click();
+  // The sheet closes once the write is on the device; the tile shows the values a moment earlier.
+  // The next upload opens a sheet of the same name, so wait for this one to go first.
+  await expect(sheet).toHaveCount(0);
   await expect(waistTile(page)).toContainText('84,5');
   await expect(page.locator('main .row', { hasText: 'Обхваты' })).toContainText('талия 84,5');
 
