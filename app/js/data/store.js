@@ -10,8 +10,8 @@ import { KINDS, bodyId, parseTime } from '../lib/bodydata.js';
 import { MODES, addDays } from '../lib/phase.js';
 import { FIELDS as NUTRITION_FIELDS, DAY_START_HOUR, nutritionId, applyExternal, accountingDate, parseDate as parseNutritionDate } from '../lib/nutrition.js';
 import {
-  normalizeItem, validateOptions, itemDiff, manualId, oneTapQty, makeEntry, checkChoice, presetOf, recalcEntry, scaleEntry, daySum, diarySig,
-  diaryRecord, takeDiary, daysToClose,
+  normalizeItem, validateOptions, itemDiff, withKeptPresets, manualId, oneTapQty, makeEntry, editEntry, optionsChanged, checkChoice, presetOf,
+  recalcEntry, daySum, diarySig, diaryRecord, takeDiary, daysToClose,
 } from '../lib/food.js';
 
 export const ENTITIES = ['sessions', 'sets', 'metrics', 'records', 'exercises', 'body', 'sleep', 'phases', 'nutrition', 'nutritionGoals', 'foodItems', 'foodLog'];
@@ -748,7 +748,8 @@ export function createStore(adapter, { now = () => Date.now() } = {}) {
   // --- food diary: the catalog, what was eaten, the day it sums to ------------------------------
   // The pure rules are in lib/food.js. A change of diary entries is saved in one transaction with the
   // nutrition record of every date it touches (source 'diary'; another source is never overwritten
-  // here — diaryConflicts lists the difference and the owner decides).
+  // here — diaryConflicts lists the difference and the owner decides); entries that come from the
+  // sheet or a backup sum their days the same way (applyRemote).
 
   // The hour the accounting day starts (kv nutritionDayStart, 0–10; ui/nutrition.js dayStartHour).
   function dayStart() {
@@ -780,6 +781,21 @@ export function createStore(adapter, { now = () => Date.now() } = {}) {
   function keepPatch(date) {
     const entries = foodEntries(date);
     return entries.length ? { diaryKeep: keepWith(date, diarySig(daySum(entries))) } : null;
+  }
+
+  // The nutrition records to write for `dates` whose diary entries are already in memory (entries
+  // that came from the sheet or a backup): diaryRecord of each date; 'same', 'conflict' and 'none'
+  // write nothing.
+  function diaryDays(dates) {
+    if (!dates.size) return [];
+    const t = now();
+    const today = foodToday(t);
+    const out = [];
+    for (const date of dates) {
+      const r = diaryRecord(state.nutrition.get(nutritionId(date)), [...(foodByDate.get(date)?.values() || [])], { date, today, at: t });
+      if (r.rec) out.push(r.rec);
+    }
+    return out;
   }
 
   // Diary entries (new versions) + the nutrition record of each date they touch, in one write.
@@ -848,20 +864,9 @@ export function createStore(adapter, { now = () => Date.now() } = {}) {
     return rec;
   }
 
-  // Presets are made in the app: an incoming element without presets keeps the presets of the one
-  // it replaces that still fit its groups.
-  function keepPresets(cur, item) {
-    const old = cur && !cur.deleted && Array.isArray(cur.options?.presets) ? cur.options.presets : [];
-    if (!old.length || item.kind === 'set' || item.options?.presets?.length) return item.options;
-    const groups = item.options?.groups || [];
-    if (!groups.length) return item.options;
-    const fits = old.filter((p) => validateOptions({ groups, presets: [p] }).ok);
-    const v = fits.length ? validateOptions({ groups, presets: fits }) : null;
-    return v?.ok ? v.options : item.options;
-  }
-
   // The elements of a catalog file the owner chose (planCatalogImport: the new ones and the changed
-  // ones he ticked), in one write. Undo per batch (kv foodImports keeps what they replaced).
+  // ones he ticked), in one write; the presets made in the app stay (withKeptPresets). Undo per batch
+  // (kv foodImports keeps what they replaced).
   async function importFoodCatalog(items, { file = '' } = {}) {
     const batch = uid('fb');
     const work = new Map();
@@ -877,7 +882,7 @@ export function createStore(adapter, { now = () => Date.now() } = {}) {
     for (const item of work.values()) {
       const cur = state.foodItems.get(item.id);
       const live = cur && !cur.deleted;
-      const next = { ...item, options: keepPresets(cur, item) };
+      const next = withKeptPresets(cur, item);
       if (live && !itemDiff(cur, next).length) continue;
       out.push({ ...next, updatedAt: stamp(cur), deleted: false });
       before.push(cur ? { id: item.id, rec: cur } : { id: item.id, none: true });
@@ -962,21 +967,20 @@ export function createStore(adapter, { now = () => Date.now() } = {}) {
     return { entry, action: actions[day] };
   }
 
-  // The amount sheet of a diary row. With its catalog element the entry is made again by the current
-  // catalog; without it, only the amount and «съел %» change (the snapshot is scaled).
+  // The amount sheet of a diary row (lib/food.js editEntry): the amount and «съел %» scale the
+  // snapshot; other options make it again by the current catalog element (and are checked); the name
+  // and place stay what was eaten. `opts` left out = as they were.
   async function updateFood(id, { qty, opts } = {}) {
     const entry = state.foodLog.get(id);
     if (!entry || entry.deleted) throw new Error('Записи нет в дневнике');
     const amount = checkAmount(qty === undefined ? entry.qty : qty);
-    const item = state.foodItems.get(entry.itemId);
-    let next;
-    if (item && !item.deleted) {
-      const o = opts === undefined ? entry.opts : opts;
-      next = makeEntry(item, { qty: amount, opts: o, presetId: o?.preset || null, date: entry.date, at: entry.at, id });
+    const found = state.foodItems.get(entry.itemId);
+    const item = found && !found.deleted ? found : null;
+    const o = opts === undefined ? entry.opts : opts;
+    const next = editEntry(entry, item, { qty: amount, opts: o });
+    if (item && optionsChanged(item, entry, o)) {
       const errors = checkChoice(item, next.opts?.choice);
       if (errors.length) throw fail(errors);
-    } else {
-      next = scaleEntry(entry, { qty: amount, pct: opts === undefined ? undefined : opts?.pct ?? 100 });
     }
     const rec = { ...next, updatedAt: stamp(entry), deleted: false };
     await saveFood([rec]);
@@ -1040,11 +1044,13 @@ export function createStore(adapter, { now = () => Date.now() } = {}) {
     return list.length;
   }
 
-  // «Взять из дневника»: the diary replaces the record of another source (hand values → prev).
+  // «Взять из дневника»: the diary replaces the record of another source (hand values → prev); a past
+  // day becomes final, today's a draft.
   async function takeDiaryDay(date) {
     const entries = foodEntries(date);
     if (!entries.length) throw new Error('В дневнике за этот день нет записей');
-    const rec = takeDiary(state.nutrition.get(nutritionId(date)), entries, { date, at: now() });
+    const t = now();
+    const rec = takeDiary(state.nutrition.get(nutritionId(date)), entries, { date, today: foodToday(t), at: t });
     const kept = state.kv.diaryKeep && Object.prototype.hasOwnProperty.call(state.kv.diaryKeep, date);
     await saveAll([['nutrition', [rec]]], kept ? { diaryKeep: keepWith(date, null) } : null);
     return rec;
@@ -1209,11 +1215,17 @@ export function createStore(adapter, { now = () => Date.now() } = {}) {
       ops.push({ store: 'outbox', delete: key });
     };
     let changed = 0;
+    // Dates whose diary entries came in (a moved entry: its old date too).
+    const foodDates = new Set();
     for (const entity of ENTITIES) {
       for (const r of data?.[entity] || []) {
         if (!r || !r.id) continue;
         const local = state[entity].get(r.id);
         if (local && (local.updatedAt || 0) >= (r.updatedAt || 0)) continue;
+        if (entity === 'foodLog') {
+          if (r.date) foodDates.add(r.date);
+          if (local?.date && local.date !== r.date) foodDates.add(local.date);
+        }
         undo.push([entity, r.id, local]);
         putRecord(entity, r);
         ops.push({ store: entity, value: r });
@@ -1222,6 +1234,19 @@ export function createStore(adapter, { now = () => Date.now() } = {}) {
         else if (state.outbox.has(key)) dropOutbox(key);
         changed++;
       }
+    }
+    // Diary entries from another phone (or a cell edited in App_FoodLog, or a backup): each of their
+    // days is summed again by the rule saveFood uses (diaryRecord), after the day records that came
+    // with them, and written in the same transaction for the sheet. A day that already says the sum
+    // of its entries (the other phone sent it too) or is of another source writes nothing, so two
+    // phones never send a day back and forth.
+    const days = diaryDays(foodDates);
+    for (const rec of days) {
+      undo.push(['nutrition', rec.id, state.nutrition.get(rec.id)]);
+      putRecord('nutrition', rec);
+      ops.push({ store: 'nutrition', value: rec });
+      outboxEntries.push({ entity: 'nutrition', id: rec.id, updatedAt: rec.updatedAt });
+      changed++;
     }
     const rp = normalizeProgram(data?.program);
     const programBefore = state.program;
@@ -1246,6 +1271,7 @@ export function createStore(adapter, { now = () => Date.now() } = {}) {
         emit();
         throw err;
       }
+      if (days.length) onLocalChange?.();
     }
     return { changed };
   }

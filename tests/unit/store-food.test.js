@@ -2,7 +2,8 @@
 // tap, amounts, edits, deletes) and the nutrition record of the day written with it in one
 // transaction, «Пересчитать по каталогу», a day of another source (conflict, «Оставить запись»,
 // «Взять из дневника», «Вернуть мои»), «Закрыть / Открыть день», the auto-final by the accounting
-// day, a backup. Synthetic catalog (tests/fixtures/synthetic/food-catalog.csv) and a fake clock.
+// day, entries from the sheet summing their days, a backup. Synthetic catalog
+// (tests/fixtures/synthetic/food-catalog.csv) and a fake clock.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -292,7 +293,8 @@ test('edit, delete, restore: the day follows in the same write; the last entry d
   const moved = { ...store.state.foodLog.get(a.id), date: '2026-12-15', updatedAt: again.updatedAt + 1000 };
   await store.applyRemote({ foodLog: [moved] });
   assert.deepEqual([store.foodEntries(TODAY).length, store.foodEntries('2026-12-15').map((e) => e.id)], [0, [a.id]]);
-  assert.equal(day(store).kcal, 384, 'a pull does not recompute the day: the other phone sends its own');
+  // Both days follow, as on the phone that moved it: today's diary day goes, the 15th is made (final).
+  assert.deepEqual([day(store).deleted, day(store, '2026-12-15').kcal, day(store, '2026-12-15').status, day(store, '2026-12-15').deleted], [true, 384, 'final', false]);
 });
 
 test('the sub edited in the amount sheet: the choice and sauces by the catalog; without the element only amount and «съел %»', async () => {
@@ -311,6 +313,43 @@ test('the sub edited in the amount sheet: the choice and sauces by the catalog; 
   assert.deepEqual([pct.kcal, pct.opts.pct, pct.opts.choice.bread], [962, 50, 'white']);
   assert.equal(day(store).kcal, 962);
   await assert.rejects(store.addFood({ itemId: 'sw_sub', presetId: 'my' }), /нет в каталоге/);
+});
+
+// Fix: an edit of an eaten entry re-priced it by the current catalog and took the catalog's new name
+// and place even when only the amount or «съел %» changed (or nothing: «Сохранить» as it was).
+test('an eaten entry edited after the catalog changed: amount or «съел %» only → the snapshot scaled, name and place stay; other options → the current catalog', async () => {
+  const { store, set } = await setup({ t0: at(15, 13, 0) });
+  const D = '2026-12-15';
+  const kiev = (await store.addFood({ itemId: 'st_kiev' })).entry;
+  const sub = (await store.addFood({ itemId: 'sw_sub', presetId: 'my' })).entry;
+  assert.deepEqual([kiev.kcal, sub.kcal, day(store, D).kcal], [512, 1020, 1532]);
+  set(at(16, 12, 0));
+  await store.saveFoodItem({ name: 'Котлета NEW', place: 'Другое место', kcal: 700, protein: 40 }, { id: 'st_kiev' });
+  await store.saveFoodItem({ kcal: 400 }, { id: 'sw_sub' });
+
+  // The amount sheet sends its whole state; only «½» was chosen.
+  const sheet = { choice: {}, eaten: {}, pct: 100 };
+  let e = await store.updateFood(kiev.id, { qty: 0.5, opts: sheet });
+  assert.deepEqual([e.name, e.place, e.qty, ...values(e), e.opts, e.time, e.at], ['Котлета по-киевски', 'Столовая Тест', 0.5, 256, 12.6, 15, 9.2, null, '13:00', kiev.at]);
+  // «Сохранить» with nothing changed, «съел 50%», the amount back to 1 (no options to take as a change).
+  assert.equal((await store.updateFood(kiev.id, { qty: 0.5, opts: sheet })).kcal, 256);
+  assert.deepEqual([...values(await store.updateFood(kiev.id, { qty: 0.5, opts: { ...sheet, pct: 50 } }))], [128, 6.3, 7.5, 4.6]);
+  e = await store.updateFood(kiev.id, { qty: 1 });
+  assert.deepEqual([e.name, e.qty, e.kcal, e.opts], ['Котлета по-киевски', 1, 256, { pct: 50 }]);
+
+  // The sub with its preset: twice the amount, the same options → 2 × the snapshot.
+  const same = { choice: sub.opts.choice, eaten: {}, pct: 100, preset: 'my' };
+  e = await store.updateFood(sub.id, { qty: 2, opts: same });
+  assert.deepEqual([e.name, ...values(e)], ['Сэндвич Курица терияки · Мой саб', 2040, 91.2, 84.8, 222]);
+  // «Чесночный ранч» 50%: the options changed → the current catalog (base 400), the name of the entry stays.
+  e = await store.updateFood(sub.id, { qty: 2, opts: { ...same, eaten: { ranch: 50 } } });
+  assert.deepEqual([e.name, e.place, ...values(e), e.opts.eaten, e.opts.preset], ['Сэндвич Курица терияки · Мой саб', 'Сэндвич-бар Тест', 1996, 89.2, 73, 220.6, { ranch: 50 }, 'my']);
+  // Then only «съел 50%»: the new snapshot is scaled.
+  e = await store.updateFood(sub.id, { qty: 2, opts: { ...same, eaten: { ranch: 50 }, pct: 50 } });
+  assert.deepEqual([...values(e)], [998, 44.6, 36.5, 110.3]);
+  // A choice that is not allowed is refused only when it is a change.
+  await assert.rejects(store.updateFood(sub.id, { opts: { ...same, choice: { ...same.choice, bread: null } } }), /Хлеб: выберите 1/);
+  assert.equal(day(store, D).kcal, 256 + 998);
 });
 
 test('«Пересчитать по каталогу»: entries keep their numbers until then; changed ones get the new values, names stay', async () => {
@@ -380,6 +419,149 @@ test('a day of another source: never replaced; listed until kept; «Взять �
   assert.deepEqual(c.map((x) => [x.date, x.record.source, x.diary.kcal]), [[TODAY, 'manual', 1252], ['2026-12-10', 'chatgpt', 300]]);
   assert.equal(store.diaryConflicts({ days: 90 }).length, 3);
   await assert.rejects(store.takeDiaryDay('2026-12-01'), /нет записей/);
+});
+
+// Fix: after «Взять из дневника» over a day entered by hand, deleting the day's last diary entry
+// deleted the record and the hand values in its `prev`; «Вернуть» made the day again without them.
+test('«Взять из дневника», then the last entry deleted: the hand-entered day comes back; the entry back → two sums', async () => {
+  const { store, adapter, tick } = await setup();
+  await store.saveNutrition({ date: TODAY, kcal: 3000, protein: 150, fat: 90, carbs: 380, status: 'draft', comment: 'вручную' });
+  const e = (await store.addFood({ itemId: 'st_kiev' })).entry;
+  tick(1000);
+  const took = await store.takeDiaryDay(TODAY);
+  assert.deepEqual([took.source, took.kcal, took.prev.kcal], ['diary', 512, 3000]);
+  tick(1000);
+  await store.deleteFood(e.id);
+  let d = day(store);
+  assert.deepEqual([d.deleted, d.source, ...values(d), d.status, d.comment, d.prev], [false, 'manual', 3000, 150, 90, 380, 'draft', 'вручную', null]);
+  assert.ok(d.updatedAt > took.updatedAt);
+  assert.deepEqual(stores(adapter.writes.at(-1)), ['foodLog', 'nutrition', 'outbox', 'outbox'], 'with the entry, in one write');
+  assert.deepEqual(store.diaryConflicts(), []);
+  // «Вернуть» the entry: the hand-entered day stays, the difference is asked about.
+  tick(1000);
+  await store.restoreFood(e.id);
+  assert.equal(day(store), d);
+  assert.deepEqual(store.diaryConflicts().map((c) => [c.date, c.diary.kcal, c.record.kcal, c.record.source]), [[TODAY, 512, 3000, 'manual']]);
+  // Taken again and the entry deleted again: the same hand values come back once more.
+  await store.takeDiaryDay(TODAY);
+  await store.deleteFood(e.id);
+  d = day(store);
+  assert.deepEqual([d.deleted, d.source, d.kcal, d.prev], [false, 'manual', 3000, null]);
+});
+
+// Fix: «Взять из дневника» kept the status of the record it replaced: on a past day over ChatGPT's
+// draft the diary day stayed a draft for good (the auto-final had already passed that date).
+test('«Взять из дневника» the next morning over a draft: the past day is final and stays final; today is a draft', async () => {
+  const { store, set } = await setup({ t0: at(15, 13, 0) });
+  const D = '2026-12-15';
+  await store.importNutrition([{ entry: { date: D, kcal: 1500, protein: 80, status: 'draft' }, rev: 'r1' }]);
+  await store.addFood({ itemId: 'st_kiev' });
+  await store.addFood({ itemId: 'st_lula' });
+  assert.deepEqual([day(store, D).source, day(store, D).status], ['chatgpt', 'draft']);
+  set(at(16, 8, 0));
+  await store.closeDiaryDays();
+  const took = await store.takeDiaryDay(D);
+  assert.deepEqual([took.source, took.status, took.kcal], ['diary', 'final', 812]);
+  for (const t of [at(16, 9, 0), at(17, 8, 0), at(20, 8, 0)]) {
+    set(t);
+    await store.closeDiaryDays();
+  }
+  assert.deepEqual([day(store, D).source, day(store, D).status], ['diary', 'final']);
+  // Today over a day closed by hand: a draft until the day is over.
+  await store.saveNutrition({ date: '2026-12-20', kcal: 2500, status: 'final' });
+  await store.addFood({ itemId: 'st_pure' });
+  const t = await store.takeDiaryDay('2026-12-20');
+  assert.deepEqual([t.source, t.status, t.kcal, t.prev.status], ['diary', 'draft', 180, 'final']);
+});
+
+// Fix: a file whose sandwich has presets (the fixture's «Мой саб»), imported again after a preset was
+// made in the app, was «отличаются: options» and, ticked, dropped the app's preset.
+test('the fixture again after a preset made in the app: «совпадают: 13», nothing written; a changed sandwich keeps both presets', async () => {
+  const { store, adapter } = await setup();
+  await store.savePreset('sw_sub', { name: 'Тестовый', choice: { bread: 'cheesy', sauce: ['ranch'] } });
+  const plan = planCatalogImport(parseCatalogCsv(CSV), store.state.foodItems);
+  assert.deepEqual([plan.add.length, plan.same.length, plan.changed.length], [0, 13, 0]);
+  const n = adapter.writes.length;
+  assert.deepEqual(Object.values(await store.importFoodCatalog(ITEMS)).slice(0, 2), [0, 0]);
+  assert.equal(adapter.writes.length, n, 'nothing written');
+  const changed = parseCatalogCsv(CSV.replace(',382,21.1,', ',390,21.1,'));
+  const plan2 = planCatalogImport(changed, store.state.foodItems);
+  assert.deepEqual(plan2.changed.map((c) => [c.item.id, c.fields]), [['sw_sub', ['kcal']]]);
+  const r = await store.importFoodCatalog(plan2.changed.map((c) => c.item));
+  assert.deepEqual([r.added, r.replaced], [0, 1]);
+  const sub = store.state.foodItems.get('sw_sub');
+  assert.deepEqual([sub.kcal, sub.options.presets.map((p) => p.name)], [390, ['Мой саб', 'Тестовый']]);
+  // The element of the file as it is (not the plan's) keeps them too.
+  const kcal400 = changed.rows.map((x) => x.item).find((i) => i.id === 'sw_sub');
+  await store.importFoodCatalog([{ ...kcal400, kcal: 400 }]);
+  assert.deepEqual(store.state.foodItems.get('sw_sub').options.presets.map((p) => p.name), ['Мой саб', 'Тестовый']);
+  // Undo gives back what was there, the app's preset included.
+  await store.undoFoodImport(store.state.kv.foodImports.at(-1).batch);
+  assert.deepEqual([store.state.foodItems.get('sw_sub').kcal, store.state.foodItems.get('sw_sub').options.presets.length], [390, 2]);
+});
+
+// Fix: diary entries that came from the sheet (another phone, a cell edited in App_FoodLog) did not
+// recompute the day: the day said 692 while its entries summed to 780.
+test('diary entries from the sheet recompute their days, with the outbox; the same sum or another source writes nothing; a backup the same', async () => {
+  const { store, adapter, tick } = await setup();
+  const a = (await store.addFood({ itemId: 'st_kiev' })).entry;
+  const b = (await store.addFood({ itemId: 'st_pure' })).entry;
+  assert.equal(day(store).kcal, 692);
+  await store.ack([...store.state.outbox.values()]); // synced
+  tick(5000);
+  await store.applyRemote({ foodLog: [{ ...a, kcal: 600, updatedAt: a.updatedAt + 5000 }] });
+  let d = day(store);
+  assert.deepEqual([...values(d), d.source, d.status], [780, 29.1, 36, 45.4, 'diary', 'draft']);
+  let ops = adapter.writes.at(-1);
+  assert.deepEqual(stores(ops), ['foodLog', 'nutrition', 'outbox'], 'the entry and its day in one write');
+  assert.deepEqual(queued(ops), [`nutrition:n:${TODAY}`], 'only the day goes to the sheet');
+  assert.deepEqual(store.diaryConflicts(), []);
+
+  // Another phone's entry together with its day of the same sum: nothing more to send (no ping-pong).
+  await store.ack([...store.state.outbox.values()]);
+  tick(1000);
+  const c = { ...b, id: 'fl_other', itemId: 'st_lula', name: 'Люля-кебаб из курицы', kcal: 300, protein: 31, fat: 18, carbs: 2, updatedAt: d.updatedAt + 500 };
+  await store.applyRemote({ foodLog: [c], nutrition: [{ ...d, kcal: 1080, protein: 60.1, fat: 54, carbs: 47.4, updatedAt: d.updatedAt + 600 }] });
+  assert.equal(day(store).kcal, 1080);
+  assert.deepEqual(stores(adapter.writes.at(-1)), ['foodLog', 'nutrition']);
+  assert.equal(store.state.outbox.size, 0);
+  // The same records again: nothing written at all.
+  const n = adapter.writes.length;
+  await store.applyRemote({ foodLog: [c] });
+  assert.equal(adapter.writes.length, n);
+
+  // A new past day from the sheet: created final; its only entry deleted there: the day goes.
+  tick(1000);
+  const past = { ...c, id: 'fl_past', date: '2026-12-14', updatedAt: c.updatedAt + 1000 };
+  await store.applyRemote({ foodLog: [past] });
+  assert.deepEqual([day(store, '2026-12-14').status, day(store, '2026-12-14').kcal], ['final', 300]);
+  await store.applyRemote({ foodLog: [{ ...past, deleted: true, updatedAt: past.updatedAt + 1 }] });
+  assert.equal(day(store, '2026-12-14').deleted, true);
+  // An entry moved to another date: both days follow.
+  tick(1000);
+  await store.applyRemote({ foodLog: [{ ...store.state.foodLog.get(c.id), date: '2026-12-15', updatedAt: past.updatedAt + 1000 }] });
+  assert.deepEqual([day(store).kcal, day(store, '2026-12-15').kcal, day(store, '2026-12-15').status], [780, 300, 'final']);
+
+  // A day entered by hand: an entry from the sheet is a conflict, the hand values stay and nothing is sent.
+  await store.saveNutrition({ date: '2026-12-13', kcal: 2500, protein: 140 });
+  await store.ack([...store.state.outbox.values()]);
+  const manual = day(store, '2026-12-13');
+  tick(1000);
+  await store.applyRemote({ foodLog: [{ ...c, id: 'fl_hand', date: '2026-12-13', updatedAt: manual.updatedAt + 1000 }] });
+  assert.equal(day(store, '2026-12-13'), manual);
+  assert.equal(store.state.outbox.size, 0);
+  assert.deepEqual(store.diaryConflicts().map((x) => [x.date, x.diary.kcal, x.record.kcal]), [['2026-12-13', 300, 2500]]);
+
+  // A backup with entries and no day records (or stale ones): the days are made, queued for the sheet.
+  const backup = JSON.parse(JSON.stringify(store.exportAll()));
+  const other = createStore(memoryAdapter(), { now: () => at(16, 18) });
+  await other.load();
+  await other.importBackup({ ...backup, nutrition: backup.nutrition.filter((r) => r.date !== TODAY).map((r) => (r.date === '2026-12-15' ? { ...r, kcal: 1 } : r)) });
+  assert.deepEqual([other.state.nutrition.get(`n:${TODAY}`).kcal, other.state.nutrition.get('n:2026-12-15').kcal], [780, 300]);
+  assert.ok(other.state.outbox.has(`nutrition:n:${TODAY}`));
+  assert.equal(other.state.nutrition.get('n:2026-12-13').kcal, 2500, 'the hand-entered day stays');
+  // The same backup on a phone that has it all: nothing changes.
+  assert.deepEqual(await store.importBackup(backup), { changed: 0 });
 });
 
 test('«Закрыть день» / «Открыть день»: only a live day from the diary', async () => {

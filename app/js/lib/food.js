@@ -6,7 +6,8 @@
 //    an import (new / the same / changed);
 //  * the configurator: modifier groups (bread, sauces), a size that scales everything, presets
 //    («Мой саб»), «съел %» of the whole thing or of one sauce;
-//  * an entry: its values (a snapshot), recalculation by the current catalog;
+//  * an entry: its values (a snapshot), an edit (the snapshot scaled, or made again when other
+//    options are chosen), recalculation by the current catalog;
 //  * the day: the sum of the diary → a nutrition record (source 'diary') with the same rules as the
 //    other sources (lib/nutrition.js), auto-final of past drafts;
 //  * search and ranking: «Частое» (by count and time of day), «Ещё из места» (the place eaten at);
@@ -463,12 +464,18 @@ function cleanOpts(o) {
   return Object.keys(out).length ? out : null;
 }
 
-// A foodLog record (without updatedAt / deleted): the name, place and values are a snapshot.
-export function makeEntry(item, { qty, opts = null, presetId = null, date, at, id } = {}) {
+// The opts an entry keeps: with a preset its choice under the one made in the sheet, then cleaned.
+function entryOpts(item, opts, presetId) {
   const preset = presetOf(item, presetId);
   let o = opts ? { ...opts } : null;
   if (preset) o = { ...(o || {}), choice: { ...choiceOf(item, preset.id), ...(opts?.choice || {}) }, preset: preset.id };
-  o = cleanOpts(o);
+  return cleanOpts(o);
+}
+
+// A foodLog record (without updatedAt / deleted): the name, place and values are a snapshot.
+export function makeEntry(item, { qty, opts = null, presetId = null, date, at, id } = {}) {
+  const preset = presetOf(item, presetId);
+  const o = entryOpts(item, opts, presetId);
   const amount = qty ?? oneTapQty(item);
   return {
     id: id || uid('fl'),
@@ -510,6 +517,39 @@ export function scaleEntry(entry, { qty = entry?.qty, pct } = {}) {
   return { ...entry, qty: q, opts: cleanOpts({ ...(entry?.opts || {}), pct: newPct }), ...values };
 }
 
+// What the options of an entry choose, as the catalog element sees it: per group the chosen ids
+// (the choice over the preset's and the defaults) and «съел %» of each chosen option that can be
+// eaten in part. The amount and «съел %» of the whole thing are not options.
+function configKey(item, opts) {
+  const choice = { ...choiceOf(item, opts?.preset ?? null), ...(isObj(opts?.choice) ? opts.choice : {}) };
+  return selection(item, choice)
+    .map(({ g, ids }) => {
+      const sorted = [...ids].sort();
+      const eaten = g.scale ? [] : sorted.filter((id) => g.options.find((o) => o.id === id)?.eaten).map((id) => pctOf(opts?.eaten?.[id]));
+      return `${g.id}:${sorted.join(',')}:${eaten.join(',')}`;
+    })
+    .join('|');
+}
+
+// Whether `opts` chooses other options than the entry did (a size, a bread, a sauce, how much of a
+// sauce was eaten).
+export function optionsChanged(item, entry, opts) {
+  return configKey(item, entry?.opts) !== configKey(item, opts);
+}
+
+// An eaten entry edited in the amount sheet → its next version (without updatedAt / deleted). It stays
+// what was eaten: id, date, time, name and place are kept. The amount and «съел %» scale the snapshot
+// by (qty × pct) / (old qty × old pct); only other options (optionsChanged) make the values again by
+// the current catalog element. Without the element only the amount and «съел %» can change.
+export function editEntry(entry, item, { qty = entry?.qty, opts = entry?.opts } = {}) {
+  const live = item && !item.deleted ? item : null;
+  const keep = { id: entry.id, date: entry.date, at: entry.at, time: entry.time, itemId: entry.itemId, name: entry.name, place: entry.place, unit: entry.unit };
+  const pct = opts?.pct ?? 100;
+  if (!live) return { ...scaleEntry(entry, { qty, pct }), ...keep };
+  if (!optionsChanged(live, entry, opts)) return { ...scaleEntry(entry, { qty, pct }), ...keep, opts: entryOpts(live, opts, opts?.preset || null) };
+  return { ...makeEntry(live, { qty, opts, presetId: opts?.preset || null, date: entry.date, at: entry.at, id: entry.id }), ...keep };
+}
+
 // ---------------------------------------------------------------- the day
 
 // The sum of live entries: kcal integer, macros 0.1, a field null when no entry has it.
@@ -531,9 +571,29 @@ export function diarySig(sum) {
 const sameSum = (a, b) => FIELDS.every((f) => (a?.[f] ?? null) === (b?.[f] ?? null));
 const dayEntries = (entries, date) => [...(entries || [])].filter((e) => e && !e.deleted && e.date === date);
 
+// The values entered by hand that the diary replaced (`prev`, kept by «Взять из дневника») put back
+// as the day's record, as «Вернуть мои» does; null when `prev` holds no value.
+function handRecord(cur, updatedAt) {
+  const p = cur?.prev;
+  if (!isObj(p) || !FIELDS.some((f) => p[f] != null || p.ranges?.[f])) return null;
+  return {
+    ...cur,
+    ...Object.fromEntries(FIELDS.map((f) => [f, p[f] ?? null])),
+    ranges: p.ranges || null,
+    approx: !!p.approx,
+    status: p.status || 'draft',
+    comment: p.comment || '',
+    source: 'manual',
+    prev: null,
+    updatedAt,
+    deleted: false,
+  };
+}
+
 // The diary of date D against the nutrition record n:D. Another source is never overwritten here —
-// a difference is a conflict the owner decides («Взять из дневника» → takeDiary).
-// → { action: 'create' | 'update' | 'same' | 'conflict' | 'delete' | 'none', rec, sum }
+// a difference is a conflict the owner decides («Взять из дневника» → takeDiary). The last entry of
+// a diary day that replaced hand values gone: those values come back ('restore').
+// → { action: 'create' | 'update' | 'same' | 'conflict' | 'delete' | 'restore' | 'none', rec, sum }
 export function diaryRecord(existing, entries, { date, today, at }) {
   const live = dayEntries(entries, date);
   const sum = daySum(live);
@@ -544,7 +604,11 @@ export function diaryRecord(existing, entries, { date, today, at }) {
     if (!live.length) return { action: 'none', rec: null, sum };
     return { action: sameSum(cur, sum) ? 'same' : 'conflict', rec: null, sum };
   }
-  if (!live.length) return cur ? { action: 'delete', rec: { ...cur, deleted: true, updatedAt }, sum } : { action: 'none', rec: null, sum };
+  if (!live.length) {
+    if (!cur) return { action: 'none', rec: null, sum };
+    const hand = handRecord(cur, updatedAt);
+    return hand ? { action: 'restore', rec: hand, sum } : { action: 'delete', rec: { ...cur, deleted: true, updatedAt }, sum };
+  }
   if (cur) return sameSum(cur, sum) ? { action: 'same', rec: null, sum } : { action: 'update', rec: { ...cur, ...values, updatedAt }, sum };
   const rec = {
     id: nutritionId(date),
@@ -567,8 +631,9 @@ const VALUE_KEYS = [...FIELDS, 'ranges', 'approx', 'status', 'comment', 'source'
 const valuesOf = (r) => Object.fromEntries([...VALUE_KEYS, 'updatedAt'].map((k) => [k, r[k] ?? null]));
 
 // «Взять из дневника»: the diary replaces another source; values entered by hand go to `prev`
-// («Вернуть»), the status stays.
-export function takeDiary(existing, entries, { date, at }) {
+// («Вернуть»). A diary day is a draft while it goes and final once over (a past accounting day with
+// entries, as the auto-final would make it), whatever the replaced record was.
+export function takeDiary(existing, entries, { date, today, at }) {
   const sum = daySum(dayEntries(entries, date));
   const cur = existing && !existing.deleted ? existing : null;
   return {
@@ -577,7 +642,7 @@ export function takeDiary(existing, entries, { date, at }) {
     ...Object.fromEntries(FIELDS.map((f) => [f, sum[f]])),
     ranges: null,
     approx: false,
-    status: cur?.status || 'draft',
+    status: date < today ? 'final' : 'draft',
     source: 'diary',
     comment: '',
     extRev: existing?.extRev ?? null,
@@ -888,17 +953,13 @@ function canon(v) {
   return JSON.stringify(v ?? null);
 }
 
-function optionsKey(o, kind, dropPresets) {
+function optionsKey(o, kind) {
   const v = validateOptions(o, { kind });
-  let x = v.ok ? v.options : o;
-  if (dropPresets && isObj(x) && Array.isArray(x.groups)) x = x.groups.length ? { ...x, presets: [] } : null;
-  return canon(x ?? null);
+  return canon((v.ok ? v.options : o) ?? null);
 }
 
-// The CSV fields where `b` (incoming) differs from `a` (current). Presets are made in the app: an
-// incoming item without presets does not count the current item's presets as a difference.
+// The CSV fields where `b` (incoming) differs from `a` (current).
 export function itemDiff(a, b) {
-  const noPresets = !presetsOf(b).length;
   return CSV_COLUMNS.filter((f) => {
     if (NUMERIC.includes(f)) {
       const x = parseNum(a?.[f]);
@@ -906,12 +967,28 @@ export function itemDiff(a, b) {
       return !(x === y || (Number.isNaN(x) && Number.isNaN(y)));
     }
     if (f === 'archived') return yes(a?.archived) !== yes(b?.archived);
-    if (f === 'options') return optionsKey(a?.options, a?.kind, noPresets) !== optionsKey(b?.options, b?.kind, false);
+    if (f === 'options') return optionsKey(a?.options, a?.kind) !== optionsKey(b?.options, b?.kind);
     return str(a?.[f]) !== str(b?.[f]);
   });
 }
 
+// Presets are made in the app: an incoming element (a row of a catalog file) keeps the presets of the
+// element it replaces that the file does not name (by id) and that still fit the file's groups, after
+// its own. Without groups, or a set, it stays as it is.
+export function withKeptPresets(current, incoming) {
+  if (!current || current.deleted || !incoming || incoming.kind === 'set') return incoming;
+  const groups = groupsOf(incoming);
+  if (!groups.length) return incoming;
+  const own = presetsOf(incoming);
+  const ids = new Set(own.map((p) => p.id));
+  const kept = presetsOf(current).filter((p) => !ids.has(p.id) && validateOptions({ groups, presets: [p] }).ok);
+  if (!kept.length) return incoming;
+  const v = validateOptions({ groups, presets: [...own, ...kept] });
+  return v.ok ? { ...incoming, options: v.options } : incoming;
+}
+
 // The catalog file against what is there: new (or deleted) / the same / changed (with the fields).
+// A changed row carries what would be written: the file's element with the presets made in the app.
 export function planCatalogImport(parsed, existing = new Map()) {
   const add = [];
   const same = [];
@@ -920,8 +997,9 @@ export function planCatalogImport(parsed, existing = new Map()) {
     const cur = existing.get(row.item.id);
     if (!cur || cur.deleted) add.push(row);
     else {
-      const fields = itemDiff(cur, row.item);
-      if (fields.length) changed.push({ line: row.line, item: row.item, current: cur, fields });
+      const item = withKeptPresets(cur, row.item);
+      const fields = itemDiff(cur, item);
+      if (fields.length) changed.push({ line: row.line, item, current: cur, fields });
       else same.push(row);
     }
   }

@@ -246,7 +246,8 @@ var SCHEMA = {
   },
   // One dish, drink or product of the food diary. The columns up to `archived` are the header of the
   // owner's CSV, in its order: a CSV pasted under the header gets updated_at / _srv from onEdit and
-  // reaches the phones. Values are per portion, or per 100 ml / 100 g (per = 100). options: JSON of
+  // reaches the phones, read in the app's words (foodWords_: «напиток», «мл», «на 100», «да»…).
+  // Values are per portion, or per 100 ml / 100 g (per = 100). options: JSON of
   // the configurator (groups of options and presets). `paste`: the number cells are plain text like
   // the words and ids, so a pasted «18.4» stays a number and never turns into a date.
   foodItems: {
@@ -1051,6 +1052,44 @@ function foodPer_(raw) {
   return null;
 }
 
+// A row of App_FoodCatalog in the app's words, the way the app's CSV import reads it (mirrors
+// js/lib/food.js normalizeItem: KIND_LABEL, the unit aliases, parsePer, SOURCE_LABEL,
+// CONFIDENCE_LABEL and yes() for archived). So rows pasted into the sheet reach the phones as the
+// app's own: «напиток» → drink, «мл» → ml, «на 100» → 100, «этикетка» → label, «да» → archived.
+// An empty cell gets the app's default; a word the app does not know either stays as written.
+var FOOD_KIND_WORDS = { 'блюдо': 'dish', 'напиток': 'drink', 'перекус': 'snack', 'соус': 'sauce', 'гарнир': 'side', 'домашнее': 'home', 'набор': 'set' };
+var FOOD_SOURCE_WORDS = { 'ресторан': 'restaurant', 'официальная таблица сети': 'chain', 'этикетка': 'label', 'оценка по составу': 'estimate', 'chatgpt': 'chatgpt', 'вручную': 'manual' };
+var FOOD_CONFIDENCE_WORDS = { 'высокая': 'high', 'средняя': 'medium', 'низкая': 'low' };
+
+function foodOwn_(map, key) {
+  return Object.prototype.hasOwnProperty.call(map, key);
+}
+
+// A key (dish), its Russian word (блюдо) in any case, '' → the default; anything else as it was.
+function foodWord_(raw, keys, words, dflt) {
+  var s = foodText_(raw).toLowerCase();
+  if (!s) return dflt;
+  if (foodOwn_(keys, s)) return s;
+  return foodOwn_(words, s) ? words[s] : raw;
+}
+
+// archived: TRUE / true / 1 / a checkbox, and «да», «yes», «в архиве», «архив» in any case (the app's yes()).
+function foodYes_(raw) {
+  if (raw === true || raw === false) return raw;
+  return /^(да|yes|true|1|y|в архиве|архив)/.test(foodText_(raw).toLowerCase());
+}
+
+// rec: a catalog element read by fromRow_; archived: its cell as it is in the sheet.
+function foodWords_(rec, archived) {
+  rec.kind = foodWord_(rec.kind, FOOD_KINDS, FOOD_KIND_WORDS, 'dish');
+  rec.unit = foodWord_(rec.unit, {}, FOOD_UNIT_WORDS, 'portion');
+  rec.per = foodPer_(rec.per) || rec.per;
+  rec.source = foodWord_(rec.source, FOOD_SOURCES, FOOD_SOURCE_WORDS, 'manual');
+  rec.confidence = foodWord_(rec.confidence, FOOD_CONFIDENCE, FOOD_CONFIDENCE_WORDS, 'medium');
+  rec.archived = foodYes_(archived);
+  return rec;
+}
+
 // One inbox row { name, place, unit, portion, per, kcal, protein_g, fat_g, carbs_g, comment } →
 // { ok: true, entry } or { ok: false, errors }.
 function normalizeFoodInbox_(input) {
@@ -1503,6 +1542,9 @@ function fromRow_(entity, row, table) {
   });
   if (!rec.id) return null;
   delete rec._srv;
+  // A pasted row of the catalog in the words the app's CSV import takes: the pull and the inbox see
+  // what the app would.
+  if (entity === 'foodItems') foodWords_(rec, table.map.archived >= 0 ? row[table.map.archived] : '');
   return rec;
 }
 

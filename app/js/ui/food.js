@@ -9,7 +9,7 @@ import { fmtDay, fmtNum } from '../lib/util.js';
 import { LABEL, UNIT, STATUS, SOURCE, nutritionId, amountOf, fmtAmount, dayLine, targets, percent, fmtTarget } from '../lib/nutrition.js';
 import {
   NO_PLACE, UNIT_LABEL, liveItems, rowsOf, presetOf, choiceOf, checkChoice, needsConfig, oneTapQty, entryValues, quickAmounts, fmtQty,
-  optsSummary, searchItems, frequent, morePlace, places, lastQty, daySum, recalcEntry, scaleEntry, parseNum,
+  optsSummary, searchItems, frequent, morePlace, places, lastQty, daySum, recalcEntry, editEntry, optionsChanged, parseNum,
 } from '../lib/food.js';
 import { openDay } from './nutrition.js';
 
@@ -374,8 +374,16 @@ function AmountSheet({ itemId, presetId, date, entryId, onClose }) {
   const eatenIds = new Set(groups.flatMap((g) => (g.scale ? [] : g.options.filter((o) => o.eaten && selected.has(`${g.id}\u0000${o.id}`)).map((o) => o.id))));
   const eaten = Object.fromEntries(Object.entries(s.eaten).filter(([id, v]) => eatenIds.has(id) && v < 100));
   const opts = { choice: s.choice, eaten, pct: s.pct };
-  const errors = item ? checkChoice(item, s.choice) : [];
-  const values = item ? entryValues(item, { qty: qtyOk ? qty : 0, opts }) : scaleEntry(entry, { qty: qtyOk ? qty : 0, pct: s.pct });
+  // An eaten entry: what «Сохранить» writes (store.updateFood → editEntry), shown before it is pressed.
+  // The amount and «съел %» scale what was eaten; other options are priced by the catalog as it is now.
+  const sent = !entry ? opts : item ? { ...opts, ...(s.preset ? { preset: s.preset } : {}) } : { ...(entry.opts || {}), pct: s.pct };
+  const changed = !!(entry && item && optionsChanged(item, entry, sent));
+  // A choice is checked when it is made: an entry left as it was is saved even if its dish changed since.
+  const choiceErrors = item ? checkChoice(item, s.choice) : [];
+  const errors = !entry || changed ? choiceErrors : [];
+  const amount = qtyOk ? qty : 0;
+  const values = entry ? editEntry(entry, item, { qty: amount, opts: sent }) : entryValues(item, { qty: amount, opts });
+  const repriced = changed && !!recalcEntry(entry, item)?.changed;
   const valid = qtyOk && !errors.length;
   const dirty = JSON.stringify(s) !== JSON.stringify(init.current);
 
@@ -395,7 +403,7 @@ function AmountSheet({ itemId, presetId, date, entryId, onClose }) {
   const submit = async () => {
     try {
       if (entry) {
-        await app.store.updateFood(entry.id, { qty, opts: item ? { ...opts, ...(s.preset ? { preset: s.preset } : {}) } : { ...(entry.opts || {}), pct: s.pct } });
+        await app.store.updateFood(entry.id, { qty, opts: sent });
         app.ui.toast('Сохранено');
       } else {
         const r = await app.store.addFood({ itemId: item.id, qty, opts, presetId: s.preset, date });
@@ -475,14 +483,15 @@ function AmountSheet({ itemId, presetId, date, entryId, onClose }) {
         onEaten=${(id, v) => set({ eaten: { ...s.eaten, [id]: v } })} />`)}
       ${sauce ? null : pctChips}
       <p class="food-total num" aria-live="polite">${glue(dayLine(values))}</p>
+      ${repriced ? html`<p class="muted nutr-small food-repriced">Варианты изменены — пересчёт по текущему каталогу</p>` : null}
       ${!qtyOk ? html`<p class="warn-line">Количество — число больше 0 и не больше 10 000.</p>` : null}
       ${errors.length ? html`<p class="warn-line" role="alert">${errors.join('; ')}</p>` : null}
       ${groups.length
         ? html`<div class="btn-row food-presets">
             ${applied
-              ? html`<button type="button" class="btn btn--small" onClick=${() => savePreset(applied)} disabled=${!!errors.length}>Изменить пресет</button>
+              ? html`<button type="button" class="btn btn--small" onClick=${() => savePreset(applied)} disabled=${!!choiceErrors.length}>Изменить пресет</button>
                   <button type="button" class="btn btn--small btn--danger" onClick=${dropPreset}>Удалить пресет</button>`
-              : html`<button type="button" class="btn btn--small" onClick=${() => savePreset()} disabled=${!!errors.length}>Сохранить как пресет</button>`}
+              : html`<button type="button" class="btn btn--small" onClick=${() => savePreset()} disabled=${!!choiceErrors.length}>Сохранить как пресет</button>`}
           </div>`
         : null}
       ${entry ? html`<button type="button" class="btn btn--block btn--danger food-remove" onClick=${remove}>Удалить запись</button>` : null}

@@ -3,7 +3,8 @@
 // second phone; a phone offline sends everything in one sync; with the API 6 script (v1.8.0) the
 // catalog, the diary and the day summed from it wait on the phone without an error while a set still
 // goes, and go up after the Code.gs update; the v1.8.0 app next to v1.9 on API 7 receives the diary
-// day, and its hand edit is shown on v1.9 as a conflict, never overwritten. Synthetic data only.
+// day, and its hand edit is shown on v1.9 as a conflict, never overwritten; two phones adding to the
+// same day offline end with one day that sums every entry. Synthetic data only.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -285,4 +286,52 @@ test('v1.8.0 next to v1.9 on API 7: it gets the diary day and its closing; its h
   await neu.store.keepDayRecord(D1);
   assert.deepEqual(neu.store.diaryConflicts(), []);
   assert.deepEqual([old.sync.status.state, neu.sync.status.state, neu.store.state.outbox.size, old.store.state.outbox.size], ['idle', 'idle', 0, 0]);
+});
+
+// Fix: diary entries that came from the sheet did not recompute the day on the phone that got them,
+// so two phones adding to the same day offline ended with the day of whichever synced last.
+test('two phones add to the same day offline: after their syncs one day = the sum of every entry, on both phones and in App_Nutrition', async () => {
+  setTime(10, 12, 0);
+  const gas = createGas();
+  const token = gas.call('setup');
+  let online = true;
+  const net = requests(gas);
+  const transport = async (u, p) => {
+    if (!online) throw new TypeError('Load failed');
+    return net.transport(u, p);
+  };
+  const a = await phone(gas, token, transport);
+  await a.store.importFoodCatalog(ITEMS);
+  await a.store.addFood({ itemId: 'st_kiev' });
+  await a.sync.syncNow();
+  const b = await phone(gas, token, transport);
+  await b.sync.syncNow();
+  assert.deepEqual([day(b.store).kcal, b.store.state.outbox.size], [512, 0]);
+
+  online = false;
+  await a.store.addFood({ itemId: 'st_pure' });
+  await b.store.addFood({ itemId: 'st_lula' });
+  await b.store.addFood({ itemId: 'bg_cola' });
+  assert.deepEqual([day(a.store).kcal, day(b.store).kcal], [692, 1022]);
+  online = true;
+  const sum = 512 + 180 + 300 + 210;
+  await a.sync.syncNow();
+  await b.sync.syncNow(); // its day (newer) wins in the sheet; it gets the cutlet's neighbour and sums again
+  assert.equal(day(b.store).kcal, sum);
+  await a.sync.syncNow();
+  await b.sync.syncNow();
+  for (const p of [a, b]) {
+    const d = day(p.store);
+    assert.deepEqual([d.kcal, d.source, d.deleted, p.store.foodEntries(D1).length, p.store.state.outbox.size, p.sync.status.state], [sum, 'diary', false, 4, 0, 'idle']);
+    assert.deepEqual(p.store.diaryConflicts(), []);
+  }
+  assert.deepEqual(values(day(a.store)), values(day(b.store)));
+  const n = rows(gas, 'App_Nutrition');
+  assert.deepEqual(n.map((r) => [r.id, r.kcal, r.protein_g, r.source]), [[`n:${D1}`, sum, 25.1 + 4 + 31, 'diary']]);
+  assert.equal(rows(gas, 'App_FoodLog').length, 4);
+  // Nothing goes back and forth any more.
+  net.log.length = 0;
+  await a.sync.syncNow();
+  await b.sync.syncNow();
+  assert.deepEqual(net.log.map(pushed), [{}, {}]);
 });

@@ -4,8 +4,8 @@
 // half eaten; a drink by volume and one tap; «Ещё из места» for 90 minutes; entries made offline
 // survive a reload and reach App_FoodLog / App_Nutrition once; the day becomes final at 07:00 (or at
 // the «Учётный день» hour); a manual day and the diary: two sums, «Оставить запись», «Взять из
-// дневника», «Вернуть мои»; the day sheet («Пересчитать по каталогу», close / open, a past day);
-// 320 px without sideways scrolling. Synthetic catalog only (tests/fixtures/synthetic/food-catalog.csv).
+// дневника», «Вернуть мои»; the day sheet («Пересчитать по каталогу», close / open, a past day); an
+// eaten entry edited after the catalog changed; 320 px without sideways scrolling. Synthetic catalog only (tests/fixtures/synthetic/food-catalog.csv).
 import { test, expect, devices } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -564,6 +564,52 @@ test('an entry whose dish left the catalog: only the amount and «съел %» c
   await expect.poll(() => entries(page, '2026-12-16')).toEqual([expect.objectContaining({ name: 'Котлета по-киевски', qty: 0.5, kcal: 256 })]);
   expect((await rec(page, '2026-12-16')).kcal).toBe(256);
   await expect(dayRows(page).getByRole('button', { name: /Котлета по-киевски/ })).toContainText('½ порции');
+});
+
+// Fix: an eaten entry edited after the catalog changed was priced by the catalog (and took its new
+// name) even when only the amount changed; the sheet showed the catalog's total.
+test('an eaten entry after the catalog changed: «½» halves what was eaten (shown before saving), the name stays; other options → the current catalog, with a note', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-12-16T13:05:00+03:00'));
+  await open(page);
+  await importCatalog(page);
+  await page.evaluate(async () => {
+    const { store } = window.__trainer;
+    await store.addFood({ itemId: 'st_kiev' });
+    await store.addFood({ itemId: 'sw_sub', presetId: 'my' });
+    await store.saveFoodItem({ name: 'Котлета NEW', place: 'Другое место', kcal: 700, protein: 40 }, { id: 'st_kiev' });
+    await store.saveFoodItem({ kcal: 400 }, { id: 'sw_sub' });
+  });
+  await nutritionTab(page);
+  const note = 'Варианты изменены — пересчёт по текущему каталогу';
+  const kiev = dayRows(page).getByRole('button', { name: /Котлета по-киевски/ });
+  await expect(kiev).toContainText('512 ккал');
+  await kiev.click();
+  let edit = page.getByRole('dialog', { name: 'Котлета по-киевски' });
+  await expect(edit.locator('.food-total')).toHaveText('512 ккал · Б 25,1 · Ж 30 · У 18,4');
+  await edit.getByRole('group', { name: 'Количество' }).getByRole('button', { name: '½', exact: true }).click();
+  await expect(edit.locator('.food-total')).toHaveText('256 ккал · Б 12,6 · Ж 15 · У 9,2');
+  await expect(edit.getByText(note)).toHaveCount(0);
+  await edit.getByRole('button', { name: 'Сохранить' }).click();
+  await expect(edit).toHaveCount(0);
+  await expect.poll(async () => (await entries(page, '2026-12-16'))[0]).toMatchObject({ name: 'Котлета по-киевски', qty: 0.5, kcal: 256 });
+  await expect(kiev).toContainText('256 ккал');
+  await expect(kiev).toContainText('Столовая Тест');
+  expect((await rec(page, '2026-12-16')).kcal).toBe(256 + 1020);
+
+  // The sub with its preset: as it was it stays 1020; «Чесночный ранч» 50% is priced by the catalog now.
+  const sub = dayRows(page).getByRole('button', { name: /Мой саб/ });
+  await sub.click();
+  edit = page.getByRole('dialog', { name: 'Сэндвич Курица терияки · Мой саб' });
+  await expect(edit.locator('.food-total')).toContainText('1020 ккал');
+  await expect(edit.getByText(note)).toHaveCount(0);
+  await edit.getByRole('group', { name: 'Чесночный ранч: съел %' }).getByRole('button', { name: '50%' }).click();
+  await expect(edit.getByText(note)).toBeVisible();
+  await expect(edit.locator('.food-total')).toContainText('998 ккал');
+  await edit.getByRole('button', { name: 'Сохранить' }).click();
+  await expect(edit).toHaveCount(0);
+  await expect.poll(async () => (await entries(page, '2026-12-16'))[1].kcal).toBe(998);
+  await expect(sub).toContainText('998 ккал');
+  expect((await rec(page, '2026-12-16')).kcal).toBe(256 + 998);
 });
 
 test('320 px (iPhone SE): «Питание» with the diary, the picker and the configurator fit without sideways scrolling', async ({ browser }) => {

@@ -123,6 +123,32 @@ test('a re-import: the same file writes nothing; a changed kcal is shown, not ti
   expect(sub.options.presets.map((p) => p.name)).toEqual(['Мой саб', 'Без сыра']);
 });
 
+// Fix: the fixture's sandwich has a preset («Мой саб»); the same file again after a preset made in the
+// app was «отличаются: 1» (options) and, ticked, dropped the app's preset.
+test('the file with presets again after «Тестовый» was made in the app: «совпадают: 13», nothing written; a changed sandwich keeps both presets', async ({ page }) => {
+  await openCatalog(page);
+  await seed(page);
+  await page.evaluate(() => window.__trainer.store.savePreset('sw_sub', { name: 'Тестовый', choice: { bread: 'grain', sauce: ['ranch'] } }));
+  const before = await item(page, 'sw_sub');
+  expect(before.options.presets.map((p) => p.name)).toEqual(['Мой саб', 'Тестовый']);
+  let sheet = await chooseFile(page, CSV);
+  await expect(sheet.locator('.nutr-plan')).toHaveText('Новых: 0 · совпадают: 13 · отличаются: 0 · ошибок: 0');
+  await expect(sheet.getByRole('button', { name: 'Нечего записывать' })).toBeDisabled();
+  await dropSheet(page, sheet);
+  expect(await item(page, 'sw_sub')).toEqual(before);
+
+  sheet = await chooseFile(page, CSV.replace(SUB_382, SUB_382.replace(',382,', ',390,')));
+  await expect(sheet.locator('.nutr-plan')).toHaveText('Новых: 0 · совпадают: 12 · отличаются: 1 · ошибок: 0');
+  const list = sheet.getByRole('list', { name: 'Отличаются от каталога' });
+  await expect(list).toHaveText('Сэндвич Курица терияки · Сэндвич-бар Тест — ккал 382 → 390');
+  await list.getByRole('checkbox').check();
+  await sheet.getByRole('button', { name: 'Записать 1' }).click();
+  await expect(sheet).toHaveCount(0);
+  const sub = await item(page, 'sw_sub');
+  expect(sub.kcal).toBe(390);
+  expect(sub.options.presets.map((p) => p.name)).toEqual(['Мой саб', 'Тестовый']);
+});
+
 test('a CSV with errors: line numbers and reasons, the rest importable; more than 8 errors fold', async ({ page }) => {
   await openCatalog(page);
   const head = 'id,name,place,kind,unit,portion,per,kcal,protein,fat,carbs';

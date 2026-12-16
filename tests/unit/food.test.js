@@ -6,9 +6,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   KINDS, UNITS, CSV_COLUMNS, NO_PLACE, INBOX_ACTION,
-  normText, parseNum, tagsOf, validateOptions, normalizeItem, parseCsv, parseCatalogCsv, catalogToCsv, itemDiff, planCatalogImport,
+  normText, parseNum, tagsOf, validateOptions, normalizeItem, parseCsv, parseCatalogCsv, catalogToCsv, itemDiff, planCatalogImport, withKeptPresets,
   defaultChoice, presetOf, choiceOf, checkChoice, needsConfig, entryValues, oneTapQty, quickAmounts, fmtQty, optsSummary,
-  makeEntry, recalcEntry, scaleEntry, daySum, diarySig, diaryRecord, takeDiary, daysToClose, liveItems, rowsOf, places, searchItems,
+  makeEntry, editEntry, optionsChanged, recalcEntry, scaleEntry, daySum, diarySig, diaryRecord, takeDiary, daysToClose, liveItems, rowsOf, places, searchItems,
   frequent, morePlace, lastQty, manualId, normalizeFoodInbox, applyFoodInbox, inboxId,
 } from '../../app/js/lib/food.js';
 import { accountingDate, fnv1a } from '../../app/js/lib/nutrition.js';
@@ -154,6 +154,44 @@ test('an entry whose catalog item is gone: the snapshot scaled by amount × «с
   assert.equal(scaleEntry({ ...e, opts: null }, { qty: 1, pct: 100 }).opts, null);
 });
 
+// Fix: an edit of an eaten entry re-priced it by the current catalog (and took the catalog's name)
+// even when only the amount or «съел %» changed.
+test('an eaten entry edited (editEntry): amount and «съел %» scale the snapshot, other options use the current catalog; name, place, date and time stay', () => {
+  const e = makeEntry(SUB, { presetId: 'my', opts: { eaten: { ranch: 50 } }, date: TODAY, at: at(16, 13, 5), id: 'fl_t1' });
+  assert.equal(e.kcal, 962);
+  const newer = { ...SUB, name: 'Саб NEW', place: 'Другое кафе', kcal: 400 };
+  // What the amount sheet sends: the same options, twice the amount.
+  const sheet = { choice: e.opts.choice, eaten: { ranch: 50 }, pct: 100, preset: 'my' };
+  assert.equal(optionsChanged(newer, e, sheet), false);
+  const two = editEntry(e, newer, { qty: 2, opts: sheet });
+  assert.deepEqual(
+    [two.id, two.date, two.time, two.at, two.itemId, two.name, two.place, two.unit, two.qty, two.kcal, two.protein, two.fat, two.carbs],
+    ['fl_t1', TODAY, '13:05', at(16, 13, 5), 'kt_sub', 'Саб с индейкой · Мой', 'Кафе Тест', 'portion', 2, 1924, 89.2, 73, 220.6],
+  );
+  assert.deepEqual(two.opts, e.opts);
+  // Nothing given = as it was; «съел 50%» halves the snapshot.
+  assert.deepEqual([editEntry(e, newer).kcal, editEntry(e, newer).opts], [962, e.opts]);
+  assert.deepEqual([editEntry(e, newer, { opts: { ...sheet, pct: 50 } }).kcal, editEntry(e, newer, { opts: { ...sheet, pct: 50 } }).opts.pct], [481, 50]);
+  // The ranch eaten whole now: another option → the current element (base 400), the entry's name.
+  const whole = { ...sheet, eaten: {} };
+  assert.equal(optionsChanged(newer, e, whole), true);
+  const re = editEntry(e, newer, { opts: whole });
+  assert.deepEqual([re.name, re.place, re.qty, re.kcal, re.opts], ['Саб с индейкой · Мой', 'Кафе Тест', 1, 1056, { choice: MY, preset: 'my' }]);
+  assert.equal(optionsChanged(newer, e, { ...sheet, choice: { ...MY, bread: 'parm' } }), true);
+  // Not a change: sauces in another order, «съел %» of an option not chosen, the preset's choice left to the preset.
+  assert.equal(optionsChanged(newer, e, { ...sheet, choice: { ...MY, sauce: ['mustard', 'ranch'] }, eaten: { ranch: 50, chili: 25 } }), false);
+  assert.equal(optionsChanged(newer, e, { preset: 'my', eaten: { ranch: 50 } }), false);
+  // A dish without options: the opts of the sheet say nothing.
+  const soup = item({ id: 'kt_soup', name: 'Суп тестовый', place: 'Кафе Тест', kcal: 200, protein: 10 });
+  const s = makeEntry(soup, { date: TODAY, at: at(16, 12), id: 'fl_s' });
+  const half = editEntry(s, { ...soup, name: 'Суп NEW', kcal: 300 }, { qty: 0.5, opts: { choice: {}, eaten: {}, pct: 100 } });
+  assert.deepEqual([half.name, half.kcal, half.protein, half.opts], ['Суп тестовый', 100, 5, null]);
+  // Without the element (gone from the catalog): only the amount and «съел %»; the choice stays.
+  const gone = editEntry(e, null, { qty: 2, opts: { ...sheet, choice: { bread: 'parm' }, pct: 50 } });
+  assert.deepEqual([gone.kcal, gone.opts.choice, gone.opts.pct, gone.name], [962, MY, 50, e.name]);
+  assert.equal(editEntry(e, { ...SUB, deleted: true }, { qty: 2 }).kcal, 1924);
+});
+
 test('amounts in words and quick amounts', () => {
   const portion = { unit: 'portion', per: 'portion' };
   assert.deepEqual([0.5, 1, 1.5, 2, 0.7, 5].map((q) => fmtQty(portion, q)), ['½ порции', '1 порция', '1½ порции', '2 порции', '0,7 порции', '5 порций']);
@@ -211,17 +249,54 @@ test('the diary day → its nutrition record: create, update keeping the status,
   assert.equal(diaryRecord(manual, [], { date: TODAY, today: TODAY, at: 4000 }).action, 'none');
 });
 
-test('«Взять из дневника»: hand values go to prev, ChatGPT values do not; the status stays', () => {
+test('«Взять из дневника»: hand values go to prev, ChatGPT values do not; today it is a draft', () => {
   const entries = [fe('a', TODAY, 800, 30, 15, 90)];
   const manual = { id: `n:${TODAY}`, date: TODAY, kcal: 2500, protein: 150, fat: 80, carbs: 300, ranges: null, approx: true, status: 'final', source: 'manual', comment: 'на глаз', extRev: null, prev: null, updatedAt: 7000, deleted: false };
-  const r = takeDiary(manual, entries, { date: TODAY, at: 5000 });
-  assert.deepEqual([r.source, r.kcal, r.status, r.updatedAt, r.comment, r.approx], ['diary', 800, 'final', 7001, '', false]);
+  const r = takeDiary(manual, entries, { date: TODAY, today: TODAY, at: 5000 });
+  assert.deepEqual([r.source, r.kcal, r.status, r.updatedAt, r.comment, r.approx], ['diary', 800, 'draft', 7001, '', false]);
   assert.deepEqual(r.prev, { kcal: 2500, protein: 150, fat: 80, carbs: 300, ranges: null, approx: true, status: 'final', comment: 'на глаз', source: 'manual', updatedAt: 7000 });
   const old = { kcal: 2000, source: 'manual' };
   const gpt = { ...manual, source: 'chatgpt', extRev: 'r9', status: 'draft', prev: old };
-  const g = takeDiary(gpt, entries, { date: TODAY, at: 9000 });
+  const g = takeDiary(gpt, entries, { date: TODAY, today: TODAY, at: 9000 });
   assert.deepEqual([g.prev, g.extRev, g.status, g.updatedAt], [old, 'r9', 'draft', 9000]);
-  assert.equal(takeDiary({ ...gpt, prev: null }, entries, { date: TODAY, at: 9000 }).prev, null);
+  assert.equal(takeDiary({ ...gpt, prev: null }, entries, { date: TODAY, today: TODAY, at: 9000 }).prev, null);
+});
+
+// Fix: «Взять из дневника» kept the status of the record it replaced, so ChatGPT's interim draft of a
+// past day stayed a diary draft for good (the auto-final had already passed that date).
+test('«Взять из дневника»: a past day (a finished accounting day with entries) is final, today is a draft', () => {
+  const D = '2026-12-15';
+  const gpt = { id: `n:${D}`, date: D, kcal: 1500, protein: 80, fat: null, carbs: null, ranges: null, approx: false, status: 'draft', source: 'chatgpt', comment: '', extRev: 'r1', prev: null, updatedAt: 100, deleted: false };
+  const past = takeDiary(gpt, [fe('a', D, 812, 56.1, 48, 20.4)], { date: D, today: TODAY, at: 5000 });
+  assert.deepEqual([past.source, past.status, past.kcal, past.extRev], ['diary', 'final', 812, 'r1']);
+  const finalToday = { ...gpt, id: `n:${TODAY}`, date: TODAY, source: 'manual', status: 'final' };
+  assert.equal(takeDiary(finalToday, [fe('b', TODAY, 512, 25.1, 30, 18.4)], { date: TODAY, today: TODAY, at: 5000 }).status, 'draft');
+  assert.equal(takeDiary(null, [fe('c', D, 100, 1, 1, 1)], { date: D, today: TODAY, at: 5000 }).status, 'final');
+});
+
+// Fix: deleting the day's last diary entry after «Взять из дневника» deleted the record and the hand
+// values kept in its `prev` with it.
+test('the last diary entry gone after «Взять из дневника»: the hand values come back (restore), a later entry meets them as a conflict', () => {
+  const entries = [fe('a', TODAY, 800, 30, 15, 90)];
+  const manual = { id: `n:${TODAY}`, date: TODAY, kcal: 2500, protein: 150, fat: 80, carbs: 300, ranges: { protein: [140, 160] }, approx: true, status: 'final', source: 'manual', comment: 'на глаз', extRev: 'r7', prev: null, updatedAt: 7000, deleted: false };
+  const took = takeDiary(manual, entries, { date: TODAY, today: TODAY, at: 8000 });
+  assert.equal(took.prev.kcal, 2500);
+  const gone = entries.map((e) => ({ ...e, deleted: true }));
+  const r = diaryRecord(took, gone, { date: TODAY, today: TODAY, at: 9000 });
+  assert.equal(r.action, 'restore');
+  assert.deepEqual(r.rec, {
+    id: `n:${TODAY}`, date: TODAY, kcal: 2500, protein: 150, fat: 80, carbs: 300, ranges: { protein: [140, 160] }, approx: true,
+    status: 'final', source: 'manual', comment: 'на глаз', extRev: 'r7', prev: null, updatedAt: 9000, deleted: false,
+  });
+  // The entry back («Вернуть»): the hand-entered day is not replaced, both sums are shown.
+  const again = diaryRecord(r.rec, entries, { date: TODAY, today: TODAY, at: 9500 });
+  assert.deepEqual([again.action, again.rec, again.sum.kcal], ['conflict', null, 800]);
+  // Over ChatGPT's day (its prev = the hand values it replaced): the hand values come back too.
+  const gpt = { ...manual, source: 'chatgpt', kcal: 2200, prev: { kcal: 2000, protein: 120, fat: 70, carbs: 250, ranges: null, approx: false, status: 'draft', comment: '', source: 'manual', updatedAt: 6000 } };
+  const r2 = diaryRecord(takeDiary(gpt, entries, { date: TODAY, today: TODAY, at: 8000 }), gone, { date: TODAY, today: TODAY, at: 9000 });
+  assert.deepEqual([r2.action, r2.rec.source, r2.rec.kcal, r2.rec.status, r2.rec.ranges, r2.rec.prev], ['restore', 'manual', 2000, 'draft', null, null]);
+  // A diary day without hand values behind it is deleted as before.
+  assert.equal(diaryRecord(takeDiary({ ...gpt, prev: null }, entries, { date: TODAY, today: TODAY, at: 8000 }), gone, { date: TODAY, today: TODAY, at: 9000 }).action, 'delete');
 });
 
 test('auto-final: past diary drafts after the last handled day; the accounting day decides what is past', () => {
@@ -346,13 +421,43 @@ test('CSV: the catalog out and back in is the same; the import plan says new / t
   assert.deepEqual(plan.add.map((r) => r.item.id), ['kt_note']);
   assert.deepEqual(plan.same.map((r) => r.item.id), ['ld_kiev', 'kt_sub']);
   assert.deepEqual(plan.changed.map((c) => [c.item.id, c.fields, c.current.kcal]), [['ld_old', ['kcal', 'note'], 450]]);
-  // Presets are made in the app: the same CSV without them is still «the same»; other presets are a change.
+  // Presets are made in the app: the same CSV without them is still «the same» (they are kept,
+  // withKeptPresets); other presets are a change.
   const noPresets = { ...SUB, options: { groups: SUB.options.groups, presets: [] } };
-  assert.deepEqual(itemDiff(SUB, noPresets), []);
-  assert.deepEqual(itemDiff(SUB, { ...SUB, options: { groups: SUB.options.groups } }), []);
+  const sub = new Map([['kt_sub', SUB]]);
+  for (const x of [noPresets, { ...SUB, options: { groups: SUB.options.groups } }]) {
+    assert.deepEqual(withKeptPresets(SUB, x).options, SUB.options);
+    assert.deepEqual(planCatalogImport({ rows: [{ line: 2, item: x }] }, sub).same.length, 1);
+  }
+  assert.deepEqual(itemDiff(SUB, noPresets), ['options'], 'the fields themselves differ');
+  assert.equal(withKeptPresets({ ...SUB, deleted: true }, noPresets), noPresets, 'a deleted element keeps nothing');
+  assert.equal(withKeptPresets(SUB, KIEV), KIEV, 'no groups: as it is');
   assert.deepEqual(itemDiff(SUB, { ...SUB, options: { ...SUB.options, presets: [{ id: 'x', name: 'Другой', choice: {} }] } }), ['options']);
   assert.deepEqual(itemDiff(KIEV, { ...KIEV, name: ' Котлета по-киевски ', protein: '25', archived: '' }), []);
   assert.deepEqual(itemDiff(KIEV, { ...KIEV, protein: null, archived: true }), ['protein', 'archived']);
+});
+
+// Fix: a file whose sandwich HAS presets (the format of the spec and of the fixture's «Мой саб»), read
+// again after a preset was made in the app, was «отличаются: options» and dropped the app's preset.
+test('a re-import of a file with presets keeps the presets made in the app: the same file is «the same», a changed one carries both', () => {
+  const { updatedAt, deleted, ...fromFile } = SUB;
+  const mine = { id: 'test', name: 'Тестовый', choice: { bread: 'parm', sauce: ['ranch'] } };
+  const inApp = { ...SUB, options: { ...SUB.options, presets: [...SUB.options.presets, mine] } };
+  const catalog = new Map([[SUB.id, inApp]]);
+  let plan = planCatalogImport({ rows: [{ line: 2, item: fromFile }] }, catalog);
+  assert.deepEqual([plan.add.length, plan.same.length, plan.changed.length], [0, 1, 0]);
+  // The sandwich changed in the file: only its kcal differs, and what would be written keeps both presets.
+  plan = planCatalogImport({ rows: [{ line: 2, item: { ...fromFile, kcal: 390 } }] }, catalog);
+  assert.deepEqual(plan.changed.map((c) => [c.item.id, c.fields]), [['kt_sub', ['kcal']]]);
+  assert.deepEqual(plan.changed[0].item.options.presets.map((p) => p.name), ['Мой', 'Тестовый']);
+  // A preset of the file with the id of the app's one: the file's wins (a change of options).
+  const renamed = { ...fromFile, options: { ...fromFile.options, presets: [...fromFile.options.presets, { ...mine, name: 'Из файла' }] } };
+  plan = planCatalogImport({ rows: [{ line: 2, item: renamed }] }, catalog);
+  assert.deepEqual(plan.changed.map((c) => [c.fields, c.item.options.presets.map((p) => p.name)]), [[['options'], ['Мой', 'Из файла']]]);
+  // The app's preset no longer fits the groups of the file (no «Пармезан»): it goes.
+  const groups = SUB.options.groups.map((g) => (g.id === 'bread' ? { ...g, options: g.options.filter((o) => o.id !== 'parm') } : g));
+  plan = planCatalogImport({ rows: [{ line: 2, item: { ...fromFile, options: { groups, presets: fromFile.options.presets } } }] }, catalog);
+  assert.deepEqual(plan.changed.map((c) => [c.fields, c.item.options.presets.map((p) => p.name)]), [[['options'], ['Мой']]]);
 });
 
 test('one item: defaults, Russian words, and errors per field', () => {

@@ -2,7 +2,8 @@
 // pulled (resends, newer and older versions, a second phone, big options), 570 elements in batches,
 // what the sheet refuses, a day summed from the diary (source 'diary') on API 7 and on the API 6 script,
 // a CSV pasted into App_FoodCatalog (onEdit stamps it with one write per column, and otherwise does
-// what it did), and ChatGPT's rows in App_FoodInbox. Invented dishes and places only.
+// what it did; its words read as the app's CSV import reads them), and ChatGPT's rows in
+// App_FoodInbox. Invented dishes and places only.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -11,7 +12,10 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { createGas } from '../helpers/fake-gas.js';
 import { fnv1a } from '../../app/js/lib/nutrition.js';
-import { normText, inboxId, normalizeFoodInbox, applyFoodInbox, INBOX_ACTION } from '../../app/js/lib/food.js';
+import { normText, inboxId, normalizeFoodInbox, applyFoodInbox, normalizeItem, INBOX_ACTION } from '../../app/js/lib/food.js';
+import { createStore } from '../../app/js/data/store.js';
+import { memoryAdapter } from '../../app/js/data/db.js';
+import { createSync } from '../../app/js/data/sync.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const API6 = fs.readFileSync(path.join(ROOT, 'tests/fixtures/apps-script/Code.api6.gs'), 'utf8');
@@ -410,6 +414,79 @@ test('the menu «Принять еду из ChatGPT» takes the inbox in without
   gas.call('onOpen');
   const at = items.findIndex((x) => x[1] === 'processNutritionInbox');
   assert.deepEqual(items[at + 1], ['Принять еду из ChatGPT', 'processFoodInbox']);
+});
+
+// Fix: rows pasted into App_FoodCatalog (the CHANGELOG offers it) reached the phones as written: «да»
+// in archived was false, «напиток», «мл», «на 100» stayed words (one tap on the drink gave 42 kcal
+// instead of 210) and a later archive on the phone was refused by the sheet.
+test('rows pasted into App_FoodCatalog with the words the app\'s CSV import takes: the phone gets canonical values, one tap is right, its archive syncs', async () => {
+  const { gas, token } = setup();
+  const sh = gas.sheet('App_FoodCatalog');
+  const pasted = [
+    ['t_mors', 'Морс тестовый', 'Кафе Тест', 'Напиток', 'мл', '', 'на 100', '42', '0', '0', '10,6', '500', '', 'Этикетка', 'высокая', '', '', ''],
+    ['t_soup', 'Суп тестовый', 'Кафе Тест', 'блюдо', 'portion', '300', 'portion', '150', '6', '5', '20', '', '', 'ChatGPT', 'низкая', '', '', 'да'],
+    ['t_powder', 'Порошок тестовый', 'Магазин Тест', 'перекус', 'г', '', '100 г', '360', '0', '0', '90', '50', '', 'официальная таблица сети', 'Средняя', '', '', 'В архиве'],
+    ['t_cola', 'Кола тестовая', 'Кафе Тест', 'drink', 'ml', '330', '100', '42', '0', '0', '10.6', '', '', 'chain', 'high', '', '', 'нет'],
+    ['t_odd', 'Что-то тестовое', 'Кафе Тест', 'суп', 'стакан', '', '', '100', '', '', '', '', '', '', '', '', '', 'TRUE'],
+  ];
+  sh.getRange(2, 1, pasted.length, 18).setValues(pasted);
+  gas.ctx.onEdit({ range: sh.getRange(2, 1, pasted.length, 18) });
+
+  let clock = T0 + 3600000;
+  const now = () => (clock += 17);
+  const store = createStore(memoryAdapter(), { now });
+  await store.load();
+  await store.setKV({ sync: { url: 'https://example/exec', token } });
+  const sync = createSync(store, { transport: async (_u, p) => gas.post(JSON.parse(JSON.stringify(p))), now });
+  await sync.syncNow();
+  assert.equal(sync.status.state, 'idle');
+  const got = (id) => {
+    const x = store.state.foodItems.get(id);
+    return [x.kind, x.unit, x.per, x.source, x.confidence, x.archived];
+  };
+  assert.deepEqual(got('t_mors'), ['drink', 'ml', '100', 'label', 'high', false]);
+  assert.deepEqual(got('t_soup'), ['dish', 'portion', 'portion', 'chatgpt', 'low', true]);
+  assert.deepEqual(got('t_powder'), ['snack', 'g', '100', 'chain', 'medium', true]);
+  assert.deepEqual(got('t_cola'), ['drink', 'ml', '100', 'chain', 'high', false]);
+  // Empty cells get the app's defaults; a word the app does not know stays as written.
+  assert.deepEqual(got('t_odd'), ['суп', 'стакан', 'portion', 'manual', 'medium', true]);
+  assert.deepEqual([store.state.foodItems.get('t_mors').carbs, store.state.foodItems.get('t_mors').defaultQty], [10.6, 500]);
+
+  // One tap on the drink: 500 ml.
+  const { entry } = await store.addFood({ itemId: 't_mors' });
+  assert.deepEqual([entry.qty, entry.unit, entry.kcal, entry.carbs], [500, 'ml', 210, 53]);
+  // «В архив» on the phone: the sheet takes it, the row is now in the app's words.
+  await store.archiveFoodItem('t_mors', true);
+  await sync.syncNow();
+  assert.deepEqual([sync.status.state, sync.status.error, store.state.outbox.size], ['idle', null, 0]);
+  const row = byId(rows(gas, 'App_FoodCatalog')).get('t_mors');
+  assert.deepEqual([row.kind, row.unit, row.per, row.source, row.confidence, row.archived], ['drink', 'ml', '100', 'label', 'high', true]);
+
+  // ChatGPT writes the pasted soup again: the archived element is found and comes back from the archive.
+  chatgpt(gas, dish({ name: 'Суп тестовый', place: 'Кафе Тест', unit: 'portion', portion: '300', per: 'portion', kcal: '150', protein_g: '6', fat_g: '5', carbs_g: '20', comment: '' }));
+  await sync.syncNow();
+  assert.deepEqual(inbox(gas).map((r) => r.result), ['обновлён']);
+  assert.deepEqual(got('t_soup'), ['dish', 'portion', 'portion', 'chatgpt', 'low', false]);
+
+  // Every word the app's CSV import takes (lib/food.js normalizeItem) reads the same in the script.
+  const words = {
+    kind: ['', 'dish', 'Напиток', 'ПЕРЕКУС', 'соус', 'гарнир', 'домашнее', 'side'],
+    unit: ['', 'portion', 'Порция', 'порции', 'порц.', 'МЛ', 'g', 'г', 'гр.', 'шт', 'шт.', 'pc'],
+    per: ['', 'portion', 'на порцию', 'порц.', '100', 'на 100', '100 г', '100мл', 'на 100 г.'],
+    source: ['', 'restaurant', 'Ресторан', 'официальная таблица сети', 'этикетка', 'оценка по составу', 'ChatGPT', 'вручную', 'estimate'],
+    confidence: ['', 'high', 'Высокая', 'средняя', 'НИЗКАЯ'],
+    archived: ['', 'да', 'Да', 'yes', 'TRUE', 'true', '1', 'в архиве', 'Архив', 'нет', 'FALSE', 'false', '0'],
+  };
+  const KEYS = ['kind', 'unit', 'per', 'source', 'confidence', 'archived'];
+  for (const [field, list] of Object.entries(words)) {
+    for (const w of list) {
+      const cells = { kind: 'dish', unit: field === 'per' ? 'ml' : 'portion', per: 'portion', source: 'manual', confidence: 'medium', archived: '', [field]: w };
+      const app = normalizeItem({ id: 't_x', name: 'Тест', kcal: '100', ...cells });
+      assert.ok(app.ok, `${field}: ${w}`);
+      const gs = gas.ctx.foodWords_({ ...cells, archived: false }, cells.archived);
+      assert.deepEqual(KEYS.map((k) => gs[k]), KEYS.map((k) => app.item[k]), `${field}: «${w}»`);
+    }
+  }
 });
 
 // The same rows through the app (lib/food.js, for a paste in the app) and through the script (the
