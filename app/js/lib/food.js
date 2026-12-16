@@ -1,0 +1,989 @@
+// «Дневник еды»: the catalog of dishes, drinks and home food (foodItems, sheet App_FoodCatalog) and
+// what was eaten (foodLog, sheet App_FoodLog). Pure functions — no storage, no DOM, no clock: the
+// time always comes in through parameters.
+//
+//  * the catalog: validation of one item, CSV import/export (RFC 4180, «,», «;» or tab), the plan of
+//    an import (new / the same / changed);
+//  * the configurator: modifier groups (bread, sauces), a size that scales everything, presets
+//    («Мой саб»), «съел %» of the whole thing or of one sauce;
+//  * an entry: its values (a snapshot), recalculation by the current catalog;
+//  * the day: the sum of the diary → a nutrition record (source 'diary') with the same rules as the
+//    other sources (lib/nutrition.js), auto-final of past drafts;
+//  * search and ranking: «Частое» (by count and time of day), «Ещё из места» (the place eaten at);
+//  * App_FoodInbox: a dish written by ChatGPT → the catalog (apps-script/Code.gs repeats these rules).
+
+import { uid, fmtNum, fmtTime, plural, slugify } from './util.js';
+import { FIELDS, nutritionId, fnv1a, accountingDate } from './nutrition.js';
+
+export const KINDS = ['dish', 'drink', 'snack', 'sauce', 'side', 'home', 'set'];
+export const KIND_LABEL = { dish: 'блюдо', drink: 'напиток', snack: 'перекус', sauce: 'соус', side: 'гарнир', home: 'домашнее', set: 'набор' };
+export const UNITS = ['portion', 'ml', 'g', 'pcs'];
+export const UNIT_LABEL = { portion: 'порц.', ml: 'мл', g: 'г', pcs: 'шт' };
+export const SOURCES = ['restaurant', 'chain', 'label', 'estimate', 'chatgpt', 'manual'];
+export const SOURCE_LABEL = {
+  restaurant: 'ресторан', chain: 'официальная таблица сети', label: 'этикетка', estimate: 'оценка по составу', chatgpt: 'ChatGPT', manual: 'вручную',
+};
+export const CONFIDENCE = ['high', 'medium', 'low'];
+export const CONFIDENCE_LABEL = { high: 'высокая', medium: 'средняя', low: 'низкая' };
+export const CSV_COLUMNS = ['id', 'name', 'place', 'kind', 'unit', 'portion', 'per', 'kcal', 'protein', 'fat', 'carbs', 'defaultQty', 'options', 'source', 'confidence', 'note', 'tags', 'archived'];
+export const ITEM_LIMITS = { kcal: 5000, protein: 500, fat: 500, carbs: 500, portion: 5000, defaultQty: 5000 };
+export const ID_RE = /^[A-Za-z0-9_:\-]{1,80}$/;
+export const NO_PLACE = 'Без места';
+export const INBOX_ACTION = { create: 'создан', update: 'обновлён', same: 'без изменений' };
+
+const OPT_ID_RE = /^[A-Za-z0-9_\-]{1,40}$/;
+const FIELD_LABEL = { kcal: 'калории', protein: 'белки', fat: 'жиры', carbs: 'углеводы', portion: 'порция', defaultQty: 'количество по умолчанию' };
+const DAY = 86400000;
+const NUMERIC = ['portion', 'kcal', 'protein', 'fat', 'carbs', 'defaultQty'];
+
+// ---------------------------------------------------------------- small helpers
+
+// kcal → integer, macros → 0.1; a tiny nudge so that 45.599999… is 45.6 and 0.15×10 rounds up.
+function round(x, digits = 0) {
+  const p = 10 ** digits;
+  const v = x * p;
+  return Math.round(v + (v >= 0 ? 1e-6 : -1e-6)) / p;
+}
+
+const listOf = (items) => (items instanceof Map ? [...items.values()] : [...(items || [])]);
+const str = (v) => String(v ?? '').trim();
+const has = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k);
+const isObj = (v) => v != null && typeof v === 'object' && !Array.isArray(v);
+const quoteName = (x, i) => (x?.name ? `«${str(x.name)}»` : x?.id ? `«${str(x.id)}»` : `№${i + 1}`);
+
+function yes(raw) {
+  if (raw === true || raw === false) return raw;
+  return /^(да|yes|true|1|y|в архиве|архив)/.test(str(raw).toLowerCase());
+}
+
+// Lower case, «ё» = «е», quotes dropped, any run of other non-letters/digits → one space.
+export function normText(s) {
+  return String(s ?? '')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/[«»"']/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+// '12,5' / ' 12.5 ' / 12.5 → 12.5; '' / '-' / null → null; anything else → NaN.
+export function parseNum(raw) {
+  if (raw == null) return null;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : NaN;
+  const s = String(raw).replace(/[\s ]+/g, '');
+  if (!s || s === '-' || s === '—' || s === '–') return null;
+  if (!/^[-+]?(\d+([.,]\d*)?|[.,]\d+)$/.test(s)) return NaN;
+  return Number(s.replace(',', '.'));
+}
+
+export function tagsOf(item) {
+  return str(item?.tags).split(/[,;]/).map((t) => t.trim()).filter(Boolean);
+}
+
+function pickWord(list, labels, raw, dflt) {
+  const s = str(raw).toLowerCase();
+  if (!s) return dflt;
+  if (list.includes(s)) return s;
+  return list.find((k) => labels[k] === s) ?? null;
+}
+
+const UNIT_ALIAS = {
+  portion: 'portion', порция: 'portion', порции: 'portion', порц: 'portion', 'порц.': 'portion',
+  ml: 'ml', мл: 'ml', g: 'g', г: 'g', гр: 'g', 'гр.': 'g', pcs: 'pcs', pc: 'pcs', шт: 'pcs', 'шт.': 'pcs',
+};
+function parseUnit(raw) {
+  const s = str(raw).toLowerCase();
+  return s ? UNIT_ALIAS[s] ?? null : 'portion';
+}
+
+// 'portion' | '100' («100», «100г», «100 мл», «на 100», «на 100 г»); null for anything else.
+function parsePer(raw) {
+  const s = str(raw).toLowerCase().replace(/\s+/g, ' ');
+  if (!s || /^(portion|порция|порц\.?|на порцию)$/.test(s)) return 'portion';
+  if (/^(на ?)?100 ?(г|гр|g|мл|ml)?\.?$/.test(s)) return '100';
+  return null;
+}
+
+// ---------------------------------------------------------------- options (the configurator)
+
+// raw: null / '' / an object / its JSON. → { ok: true, options } (null when empty) | { ok: false, errors }.
+// Groups and presets for a dish; { items: [{ itemId, qty, opts }] } for a 'set'.
+export function validateOptions(raw, { kind } = {}) {
+  if (raw == null || (typeof raw === 'string' && !raw.trim())) return { ok: true, options: null };
+  let obj = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return { ok: false, errors: ['Опции: не JSON'] };
+    }
+  }
+  if (obj == null) return { ok: true, options: null };
+  if (!isObj(obj)) return { ok: false, errors: [kind === 'set' ? 'Набор: нужен объект { items }' : 'Опции: нужен объект { groups, presets }'] };
+  return kind === 'set' ? validateSet(obj) : validateGroups(obj);
+}
+
+function validateSet(obj) {
+  const errors = [];
+  if (!Array.isArray(obj.items) || !obj.items.length) return { ok: false, errors: ['Набор: нет блюд (items)'] };
+  const items = obj.items.map((x, i) => {
+    const itemId = str(x?.itemId);
+    const qty = parseNum(x?.qty);
+    if (!ID_RE.test(itemId)) errors.push(`Набор: позиция ${i + 1}: нет id блюда`);
+    if (qty == null || Number.isNaN(qty) || qty <= 0 || qty > ITEM_LIMITS.defaultQty) errors.push(`Набор: позиция ${i + 1}: количество — число больше 0`);
+    if (x?.opts != null && !isObj(x.opts)) errors.push(`Набор: позиция ${i + 1}: opts — объект`);
+    return { itemId, qty, opts: isObj(x?.opts) ? x.opts : null };
+  });
+  return errors.length ? { ok: false, errors } : { ok: true, options: { items } };
+}
+
+function intOrNull(raw) {
+  const v = parseNum(raw);
+  return v === null ? null : Number.isInteger(v) && v >= 0 ? v : NaN;
+}
+
+function validateGroups(obj) {
+  const errors = [];
+  const rawGroups = obj.groups ?? [];
+  const rawPresets = obj.presets ?? [];
+  if (!Array.isArray(rawGroups)) errors.push('Опции: groups — список групп');
+  if (!Array.isArray(rawPresets)) errors.push('Опции: presets — список');
+  if (errors.length) return { ok: false, errors };
+  const groups = [];
+  const gIds = new Set();
+  rawGroups.forEach((g, gi) => {
+    const where = `Опции: группа ${quoteName(g, gi)}`;
+    if (!isObj(g)) {
+      errors.push(`${where}: нужен объект`);
+      return;
+    }
+    const id = str(g.id);
+    const name = str(g.name);
+    if (!OPT_ID_RE.test(id)) errors.push(`${where}: id — латиница, цифры, _ и - (до 40)`);
+    else if (gIds.has(id)) errors.push(`Опции: две группы с id «${id}»`);
+    gIds.add(id);
+    if (!name) errors.push(`${where}: нет названия`);
+    else if (name.length > 60) errors.push(`${where}: название длиннее 60 символов`);
+    const type = g.type == null || g.type === '' ? 'one' : str(g.type).toLowerCase();
+    if (type !== 'one' && type !== 'many') errors.push(`${where}: тип one или many`);
+    const scale = yes(g.scale ?? false);
+    if (scale && type !== 'one') errors.push(`${where}: размер (scale) — только с типом one`);
+    let min = intOrNull(g.min);
+    let max = intOrNull(g.max);
+    if (min === null) min = 0;
+    if (max === null) max = type === 'one' ? 1 : null;
+    const rangeOk = !(Number.isNaN(min) || Number.isNaN(max) || (max != null && min > max));
+    if (!rangeOk) errors.push(`${where}: min и max — целые, 0 ≤ min ≤ max`);
+    else if (type === 'one' && max > 1) errors.push(`${where}: для типа one max не больше 1`);
+    const rawOpts = Array.isArray(g.options) ? g.options : [];
+    if (!rawOpts.length) errors.push(`${where} без вариантов`);
+    const oIds = new Set();
+    const options = rawOpts.map((o, oi) => {
+      const at = `Опции: ${quoteName(g, gi)} → ${quoteName(o, oi)}`;
+      const out = { id: str(o?.id), name: str(o?.name) };
+      if (!isObj(o)) {
+        errors.push(`${at}: нужен объект`);
+        return out;
+      }
+      if (!OPT_ID_RE.test(out.id)) errors.push(`${at}: id — латиница, цифры, _ и - (до 40)`);
+      else if (oIds.has(out.id)) errors.push(`${where}: два варианта с id «${out.id}»`);
+      oIds.add(out.id);
+      if (!out.name) errors.push(`${at}: нет названия`);
+      else if (out.name.length > 60) errors.push(`${at}: название длиннее 60 символов`);
+      // Values are deltas to the base: a lighter bread or «без сыра» may be negative.
+      for (const f of FIELDS) {
+        const v = parseNum(o[f]);
+        const lim = ITEM_LIMITS[f];
+        if (v === null) out[f] = null;
+        else if (Number.isNaN(v) || v < -lim || v > lim) errors.push(`${at}: ${FIELD_LABEL[f]}: нужно число от −${lim} до ${lim}`);
+        else out[f] = v;
+      }
+      out.default = yes(o.default ?? false);
+      out.eaten = yes(o.eaten ?? false);
+      if (scale) {
+        const f = parseNum(o.factor);
+        if (f == null || Number.isNaN(f) || f <= 0 || f > 10) errors.push(`${at}: множитель (factor) больше 0 и не больше 10`);
+        else out.factor = f;
+      }
+      return out;
+    });
+    const group = { id, name, type, min: Number.isNaN(min) ? 0 : min, max: Number.isNaN(max) ? null : max, scale, options };
+    const defaults = options.filter((o) => o.default).length;
+    if (group.max != null && defaults > group.max) errors.push(`${where}: по умолчанию выбрано больше ${group.max}`);
+    if (rangeOk && options.length && group.min > options.length) errors.push(`${where}: min больше, чем вариантов`);
+    groups.push(group);
+  });
+  const presets = [];
+  if (!errors.length) {
+    const pIds = new Set();
+    const holder = { options: { groups } };
+    const defaults = defaultChoice(holder);
+    rawPresets.forEach((p, pi) => {
+      const where = `Опции: пресет ${quoteName(p, pi)}`;
+      if (!isObj(p)) {
+        errors.push(`${where}: нужен объект`);
+        return;
+      }
+      const id = str(p.id);
+      const name = str(p.name);
+      if (!OPT_ID_RE.test(id)) errors.push(`${where}: id — латиница, цифры, _ и - (до 40)`);
+      else if (pIds.has(id)) errors.push(`Опции: два пресета с id «${id}»`);
+      pIds.add(id);
+      if (!name) errors.push(`${where}: нет названия`);
+      else if (name.length > 60) errors.push(`${where}: название длиннее 60 символов`);
+      const rawChoice = p.choice ?? {};
+      if (!isObj(rawChoice)) {
+        errors.push(`${where}: choice — объект`);
+        return;
+      }
+      const choice = {};
+      let bad = false;
+      for (const [gid, v] of Object.entries(rawChoice)) {
+        const g = groups.find((x) => x.id === gid);
+        if (!g) {
+          errors.push(`${where}: нет группы «${gid}»`);
+          bad = true;
+          continue;
+        }
+        const ids = v == null || v === '' ? [] : Array.isArray(v) ? v.map(str) : [str(v)];
+        const unknown = ids.find((x) => !g.options.some((o) => o.id === x));
+        if (unknown != null) {
+          errors.push(`${where}: в группе «${g.name}» нет варианта «${unknown}»`);
+          bad = true;
+          continue;
+        }
+        if (g.type === 'one') {
+          if (ids.length > 1) {
+            errors.push(`${where}: «${g.name}» — только один вариант`);
+            bad = true;
+            continue;
+          }
+          choice[gid] = ids[0] ?? null;
+        } else choice[gid] = [...new Set(ids)];
+      }
+      if (!bad) for (const e of checkChoice(holder, { ...defaults, ...choice })) errors.push(`${where}: ${e}`);
+      presets.push({ id, name, choice });
+    });
+  }
+  if (errors.length) return { ok: false, errors };
+  return { ok: true, options: groups.length || presets.length ? { groups, presets } : null };
+}
+
+const groupsOf = (item) => (Array.isArray(item?.options?.groups) ? item.options.groups : []);
+const presetsOf = (item) => (Array.isArray(item?.options?.presets) ? item.options.presets : []);
+
+// The ids of a choice value that exist in the group, without repeats ('one' → at most one).
+function picked(g, v) {
+  const raw = v == null || v === '' ? [] : Array.isArray(v) ? v : [v];
+  const ids = [...new Set(raw.filter((id) => g.options.some((o) => o.id === id)))];
+  return g.type === 'many' ? ids : ids.slice(0, 1);
+}
+
+export function defaultChoice(item) {
+  const out = {};
+  for (const g of groupsOf(item)) {
+    const ids = g.options.filter((o) => o.default).map((o) => o.id);
+    if (g.type === 'many') out[g.id] = ids;
+    else if (ids.length) out[g.id] = ids[0];
+  }
+  return out;
+}
+
+export function presetOf(item, presetId) {
+  if (presetId == null) return null;
+  return presetsOf(item).find((p) => p.id === presetId) || null;
+}
+
+// The preset's choice over the defaults; a group the preset does not name keeps its defaults, an
+// explicit null / [] in the preset means «nothing» for that group.
+export function choiceOf(item, presetId = null) {
+  const out = defaultChoice(item);
+  const p = presetOf(item, presetId);
+  if (!p) return out;
+  for (const g of groupsOf(item)) {
+    if (!has(p.choice, g.id)) continue;
+    const ids = picked(g, p.choice[g.id]);
+    out[g.id] = g.type === 'many' ? ids : ids[0] ?? null;
+  }
+  return out;
+}
+
+// What is wrong with a choice: «Хлеб: выберите 1», «Соусы: не больше 3». A group the choice does
+// not name counts with its defaults.
+export function checkChoice(item, choice) {
+  const errors = [];
+  const c = { ...defaultChoice(item), ...(choice || {}) };
+  for (const g of groupsOf(item)) {
+    const v = c[g.id];
+    const raw = v == null || v === '' ? [] : Array.isArray(v) ? v : [v];
+    const unknown = raw.find((id) => !g.options.some((o) => o.id === id));
+    if (unknown != null) errors.push(`${g.name}: нет варианта «${unknown}»`);
+    const n = new Set(raw.filter((id) => g.options.some((o) => o.id === id))).size;
+    if (n < g.min) errors.push(`${g.name}: выберите ${g.min === g.max ? '' : 'хотя бы '}${g.min}`);
+    else if (g.max != null && n > g.max) errors.push(`${g.name}: не больше ${g.max}`);
+  }
+  return errors;
+}
+
+export function needsConfig(item) {
+  return groupsOf(item).some((g) => g.options.filter((o) => o.default).length < (g.min || 0));
+}
+
+// [{ g, ids }] for every group: the choice over the defaults.
+function selection(item, choice) {
+  const c = { ...defaultChoice(item), ...(choice || {}) };
+  return groupsOf(item).map((g) => ({ g, ids: picked(g, c[g.id]) }));
+}
+
+const pctOf = (v) => {
+  const n = parseNum(v);
+  return n == null || Number.isNaN(n) ? 100 : Math.min(100, Math.max(0, n));
+};
+
+// ---------------------------------------------------------------- an entry
+
+// (base + Σ selected options × eaten%) — each field not below 0 — × size factor × amount × «съел %».
+// kcal integer, macros 0.1; a macro is null only when the base and every selected option lack it.
+export function entryValues(item, { qty = 1, opts = null } = {}) {
+  const sum = {};
+  const known = {};
+  for (const f of FIELDS) {
+    const v = Number(item?.[f]);
+    known[f] = item?.[f] != null && Number.isFinite(v);
+    sum[f] = known[f] ? v : 0;
+  }
+  let factor = 1;
+  for (const { g, ids } of selection(item, opts?.choice)) {
+    for (const id of ids) {
+      const o = g.options.find((x) => x.id === id);
+      if (g.scale) {
+        const k = Number(o.factor);
+        if (k > 0) factor *= k;
+        continue;
+      }
+      const eaten = o.eaten ? pctOf(opts?.eaten?.[o.id]) : 100;
+      for (const f of FIELDS) {
+        if (o[f] == null || !Number.isFinite(Number(o[f]))) continue;
+        sum[f] += (Number(o[f]) * eaten) / 100;
+        known[f] = true;
+      }
+    }
+  }
+  const q = Number(qty ?? 1);
+  const m = item?.per === '100' ? q / 100 : q;
+  const k = factor * m * (pctOf(opts?.pct) / 100);
+  return Object.fromEntries(FIELDS.map((f) => [f, known[f] ? round(Math.max(0, sum[f]) * k, f === 'kcal' ? 0 : 1) : null]));
+}
+
+// One tap = one portion: per 'portion' → 1; per '100' → the default amount, the portion or 100.
+export function oneTapQty(item) {
+  return item?.per === '100' ? Number(item.defaultQty) || Number(item.portion) || 100 : 1;
+}
+
+// ½, 1, 1½, 2, ¼, ¾ as signs; anything else as a number with a comma.
+function fracText(q) {
+  const w = Math.floor(q + 1e-9);
+  const f = q - w;
+  if (f < 1e-9) return String(w);
+  const sign = [[0.25, '¼'], [0.5, '½'], [0.75, '¾']].find(([v]) => Math.abs(f - v) < 1e-9);
+  return sign ? `${w || ''}${sign[1]}` : fmtNum(q, 2);
+}
+
+export function quickAmounts(item, lastQty = null) {
+  const per100 = item?.per === '100';
+  const list = per100 && item.unit === 'ml' ? [330, 500, 1000, 1500] : per100 && item.unit === 'g' ? [25, 50, 75, 100] : [0.5, 1, 1.5, 2];
+  const label = (q) => (per100 ? fmtQty(item, q) : fracText(q));
+  const out = list.map((qty) => ({ qty, label: label(qty) }));
+  const last = Number(lastQty);
+  if (lastQty != null && last > 0 && !list.some((q) => Math.abs(q - last) < 1e-9)) out.push({ qty: last, label: label(last), last: true });
+  return out;
+}
+
+// '500 мл', '50 г', '½ порции', '1 порция', '1½ порции', '2 порции', '0,7 порции', '6 шт'. An entry
+// carries no `per`: an amount in ml/g of 10 or more is then taken as ml/g, not as portions.
+export function fmtQty(x, qty) {
+  const q = Number(qty);
+  const unit = x?.unit || 'portion';
+  const per = x?.per ?? ((unit === 'ml' || unit === 'g') && q >= 10 ? '100' : 'portion');
+  if (per === '100') return `${fmtNum(q, 1)} ${UNIT_LABEL[unit] || ''}`.trim();
+  if (unit === 'pcs') return `${fmtNum(q * (Number(x?.portion) || 1), 1)} шт`;
+  if (Number.isInteger(q)) return `${q} ${plural(q, 'порция', 'порции', 'порций')}`;
+  return `${fracText(q)} порции`;
+}
+
+// «30 см, Пармезан, Ранч 50%, съел 50%»: the size first, then the groups whose choice differs from
+// the defaults (or from the preset when the entry was made from one), sauces eaten in part, «съел».
+export function optsSummary(item, opts) {
+  const parts = [];
+  const pct = pctOf(opts?.pct);
+  if (item) {
+    const base = selection(item, choiceOf(item, opts?.preset ?? null));
+    const now = selection(item, opts?.choice);
+    const eatenText = (g, o) => {
+      const e = o.eaten && !g.scale ? pctOf(opts?.eaten?.[o.id]) : 100;
+      return e < 100 ? `${o.name} ${fmtNum(e, 0)}%` : o.name;
+    };
+    const shown = new Set();
+    const order = [...now.filter((s) => s.g.scale), ...now.filter((s) => !s.g.scale)];
+    for (const { g, ids } of order) {
+      const was = base.find((s) => s.g.id === g.id)?.ids || [];
+      const same = was.length === ids.length && was.every((id) => ids.includes(id));
+      if (same) continue;
+      if (!ids.length) parts.push(`${g.name}: нет`);
+      for (const id of ids) {
+        const o = g.options.find((x) => x.id === id);
+        parts.push(eatenText(g, o));
+        shown.add(`${g.id}\u0000${id}`);
+      }
+    }
+    for (const { g, ids } of now) {
+      if (g.scale) continue;
+      for (const id of ids) {
+        const o = g.options.find((x) => x.id === id);
+        if (shown.has(`${g.id}\u0000${id}`) || !o.eaten || pctOf(opts?.eaten?.[o.id]) >= 100) continue;
+        parts.push(eatenText(g, o));
+      }
+    }
+  }
+  if (pct < 100) parts.push(`съел ${fmtNum(pct, 0)}%`);
+  return parts.join(', ');
+}
+
+// Drop what says nothing: an empty choice, «съел 100%», sauces eaten whole.
+function cleanOpts(o) {
+  if (!isObj(o)) return null;
+  const out = { ...o };
+  if (!isObj(out.choice) || !Object.keys(out.choice).length) delete out.choice;
+  const eaten = isObj(out.eaten) ? Object.fromEntries(Object.entries(out.eaten).filter(([, v]) => pctOf(v) < 100)) : {};
+  if (Object.keys(eaten).length) out.eaten = eaten;
+  else delete out.eaten;
+  if (pctOf(out.pct) < 100) out.pct = pctOf(out.pct);
+  else delete out.pct;
+  if (!out.preset) delete out.preset;
+  return Object.keys(out).length ? out : null;
+}
+
+// A foodLog record (without updatedAt / deleted): the name, place and values are a snapshot.
+export function makeEntry(item, { qty, opts = null, presetId = null, date, at, id } = {}) {
+  const preset = presetOf(item, presetId);
+  let o = opts ? { ...opts } : null;
+  if (preset) o = { ...(o || {}), choice: { ...choiceOf(item, preset.id), ...(opts?.choice || {}) }, preset: preset.id };
+  o = cleanOpts(o);
+  const amount = qty ?? oneTapQty(item);
+  return {
+    id: id || uid('fl'),
+    date: date || accountingDate(new Date(at)),
+    at,
+    time: fmtTime(at),
+    itemId: item.id,
+    name: preset ? `${item.name} · ${preset.name}` : item.name,
+    place: item.place || '',
+    unit: item.unit || 'portion',
+    qty: amount,
+    opts: o,
+    ...entryValues(item, { qty: amount, opts: o }),
+  };
+}
+
+const valuesOfEntry = (e) => Object.fromEntries(FIELDS.map((f) => [f, e?.[f] ?? null]));
+
+// An entry against the current catalog: what it says and what it would say now.
+export function recalcEntry(entry, item) {
+  if (!item || item.deleted) return null;
+  const before = valuesOfEntry(entry);
+  const after = entryValues(item, { qty: entry.qty, opts: entry.opts });
+  return { before, after, changed: FIELDS.some((f) => before[f] !== after[f]) };
+}
+
+// ---------------------------------------------------------------- the day
+
+// The sum of live entries: kcal integer, macros 0.1, a field null when no entry has it.
+export function daySum(entries) {
+  const live = [...(entries || [])].filter((e) => e && !e.deleted);
+  const out = {};
+  for (const f of FIELDS) {
+    const vals = live.map((e) => e[f]).filter((v) => v != null && Number.isFinite(Number(v)));
+    out[f] = vals.length ? round(vals.reduce((s, v) => s + Number(v), 0), f === 'kcal' ? 0 : 1) : null;
+  }
+  out.count = live.length;
+  return out;
+}
+
+export function diarySig(sum) {
+  return FIELDS.map((f) => sum?.[f] ?? '').join('|');
+}
+
+const sameSum = (a, b) => FIELDS.every((f) => (a?.[f] ?? null) === (b?.[f] ?? null));
+const dayEntries = (entries, date) => [...(entries || [])].filter((e) => e && !e.deleted && e.date === date);
+
+// The diary of date D against the nutrition record n:D. Another source is never overwritten here —
+// a difference is a conflict the owner decides («Взять из дневника» → takeDiary).
+// → { action: 'create' | 'update' | 'same' | 'conflict' | 'delete' | 'none', rec, sum }
+export function diaryRecord(existing, entries, { date, today, at }) {
+  const live = dayEntries(entries, date);
+  const sum = daySum(live);
+  const values = Object.fromEntries(FIELDS.map((f) => [f, sum[f]]));
+  const cur = existing && !existing.deleted ? existing : null;
+  const updatedAt = Math.max(at, (existing?.updatedAt || 0) + 1);
+  if (cur && cur.source !== 'diary') {
+    if (!live.length) return { action: 'none', rec: null, sum };
+    return { action: sameSum(cur, sum) ? 'same' : 'conflict', rec: null, sum };
+  }
+  if (!live.length) return cur ? { action: 'delete', rec: { ...cur, deleted: true, updatedAt }, sum } : { action: 'none', rec: null, sum };
+  if (cur) return sameSum(cur, sum) ? { action: 'same', rec: null, sum } : { action: 'update', rec: { ...cur, ...values, updatedAt }, sum };
+  const rec = {
+    id: nutritionId(date),
+    date,
+    ...values,
+    ranges: null,
+    approx: false,
+    status: date < today ? 'final' : 'draft',
+    source: 'diary',
+    comment: '',
+    extRev: existing?.extRev ?? null,
+    prev: null,
+    updatedAt,
+    deleted: false,
+  };
+  return { action: 'create', rec, sum };
+}
+
+const VALUE_KEYS = [...FIELDS, 'ranges', 'approx', 'status', 'comment', 'source'];
+const valuesOf = (r) => Object.fromEntries([...VALUE_KEYS, 'updatedAt'].map((k) => [k, r[k] ?? null]));
+
+// «Взять из дневника»: the diary replaces another source; values entered by hand go to `prev`
+// («Вернуть»), the status stays.
+export function takeDiary(existing, entries, { date, at }) {
+  const sum = daySum(dayEntries(entries, date));
+  const cur = existing && !existing.deleted ? existing : null;
+  return {
+    id: nutritionId(date),
+    date,
+    ...Object.fromEntries(FIELDS.map((f) => [f, sum[f]])),
+    ranges: null,
+    approx: false,
+    status: cur?.status || 'draft',
+    source: 'diary',
+    comment: '',
+    extRev: existing?.extRev ?? null,
+    prev: cur ? (cur.source === 'manual' ? valuesOf(cur) : cur.prev || null) : null,
+    updatedAt: Math.max(at, (existing?.updatedAt || 0) + 1),
+    deleted: false,
+  };
+}
+
+// Auto-final: diary drafts of past accounting days not closed yet (after `through`, the last day
+// already handled — a day reopened by hand stays open).
+export function daysToClose(records, { today, through = null }) {
+  return listOf(records)
+    .filter((r) => r && !r.deleted && r.source === 'diary' && r.status === 'draft' && r.date < today && (through == null || r.date > through))
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
+// ---------------------------------------------------------------- lists, search, ranking
+
+export function liveItems(items) {
+  return listOf(items).filter((i) => i && !i.deleted && !i.archived && i.kind !== 'set');
+}
+
+// The item itself and one row per preset.
+export function rowsOf(item) {
+  return [{ item, presetId: null }, ...presetsOf(item).map((p) => ({ item, presetId: p.id }))];
+}
+
+const rowName = (r) => {
+  const p = presetOf(r.item, r.presetId);
+  return p ? `${r.item.name} · ${p.name}` : r.item.name;
+};
+const rowKey = (itemId, presetId) => `${itemId}\u0000${presetId || ''}`;
+// The preset of a log entry, if the item still has it.
+const presetKey = (item, e) => (e?.opts?.preset && presetOf(item, e.opts.preset) ? e.opts.preset : null);
+
+export function places(items) {
+  const m = new Map();
+  for (const i of liveItems(items)) {
+    const p = str(i.place);
+    m.set(p, (m.get(p) || 0) + 1);
+  }
+  return [...m]
+    .map(([place, count]) => ({ place, count }))
+    .sort((a, b) => (a.place === '') - (b.place === '') || a.place.localeCompare(b.place, 'ru'));
+}
+
+// Every query word is a part of the name + place (+ the preset name for a preset row).
+export function searchItems(items, query, { counts = null } = {}) {
+  const words = normText(query).split(' ').filter(Boolean);
+  if (!words.length) return [];
+  const out = [];
+  for (const item of liveItems(items)) {
+    for (const row of rowsOf(item)) {
+      const p = presetOf(item, row.presetId);
+      const hay = normText(`${item.name} ${item.place || ''}${p ? ' ' + p.name : ''}`);
+      if (words.every((w) => hay.includes(w))) out.push(row);
+    }
+  }
+  const first = (r) => (normText(r.item.name).startsWith(words[0]) ? 0 : 1);
+  const count = (r) => counts?.get(r.item.id) || 0;
+  return out.sort(
+    (a, b) => first(a) - first(b) || count(b) - count(a) || rowName(a).localeCompare(rowName(b), 'ru') || str(a.item.place).localeCompare(str(b.item.place), 'ru'),
+  );
+}
+
+const hourOf = (ms) => {
+  const d = new Date(ms);
+  return d.getHours() + d.getMinutes() / 60;
+};
+
+// «Частое»: the rows eaten in the last `days` days; an entry eaten near this time of day counts up
+// to three times (1 + 2 × closeness within 3 hours).
+export function frequent(log, items, { now, limit = 8, days = 30, boost = null } = {}) {
+  const byId = new Map(liveItems(items).map((i) => [i.id, i]));
+  const rows = new Map();
+  const nowH = hourOf(now);
+  for (const e of listOf(log)) {
+    if (!e || e.deleted || e.at > now || e.at < now - days * DAY) continue;
+    const item = byId.get(e.itemId);
+    if (!item) continue;
+    const presetId = presetKey(item, e);
+    const key = rowKey(item.id, presetId);
+    let r = rows.get(key);
+    if (!r) rows.set(key, (r = { item, presetId, count: 0, score: 0, last: 0 }));
+    const diff = Math.abs(hourOf(e.at) - nowH);
+    const d = Math.min(diff, 24 - diff);
+    r.count++;
+    r.score += 1 + 2 * Math.max(0, 1 - d / 3);
+    r.last = Math.max(r.last, e.at);
+  }
+  const out = [...rows.values()].map((r) => {
+    const b = boost ? Number(boost(r.item)) : 1;
+    return { ...r, score: r.score * (Number.isFinite(b) ? b : 1) };
+  });
+  out.sort((a, b) => b.score - a.score || b.count - a.count || b.last - a.last);
+  return out.slice(0, limit).map(({ item, presetId, count, score }) => ({ item, presetId, count, score }));
+}
+
+// «Ещё из <места>»: something from a place was logged in the last `windowMin` minutes → the rest of
+// that place's menu, the most eaten first.
+export function morePlace(log, items, { now, windowMin = 90, days = 30 } = {}) {
+  const live = liveItems(items);
+  const entries = listOf(log).filter((e) => e && !e.deleted && e.at <= now);
+  const recent = entries.filter((e) => e.at >= now - windowMin * 60000 && normText(e.place)).sort((a, b) => b.at - a.at);
+  for (const e of recent) {
+    const key = normText(e.place);
+    const own = live.filter((i) => normText(i.place) === key);
+    if (!own.length) continue;
+    const byId = new Map(own.map((i) => [i.id, i]));
+    const counts = new Map();
+    for (const x of entries) {
+      if (x.at < now - days * DAY || !byId.has(x.itemId)) continue;
+      const k = rowKey(x.itemId, presetKey(byId.get(x.itemId), x));
+      counts.set(k, (counts.get(k) || 0) + 1);
+    }
+    const rows = own.flatMap(rowsOf).map((r) => ({ ...r, count: counts.get(rowKey(r.item.id, r.presetId)) || 0 }));
+    rows.sort((a, b) => b.count - a.count || rowName(a).localeCompare(rowName(b), 'ru'));
+    return { place: own[0].place, rows };
+  }
+  return null;
+}
+
+export function lastQty(log, itemId) {
+  let best = null;
+  for (const e of listOf(log)) if (e && !e.deleted && e.itemId === itemId && (!best || e.at > best.at)) best = e;
+  return best ? best.qty : null;
+}
+
+const slug40 = (name) => slugify(name).replace(/-/g, '_').slice(0, 40);
+
+// An id for an item made in the app: 'u_' + the name in Latin letters, _2, _3… when taken.
+export function manualId(name, taken = new Set()) {
+  const base = `u_${slug40(name)}`;
+  if (!taken.has(base)) return base;
+  let n = 2;
+  while (taken.has(`${base}_${n}`)) n++;
+  return `${base}_${n}`;
+}
+
+// ---------------------------------------------------------------- the catalog: one item, CSV
+
+// A CSV row or a form → a catalog item (without updatedAt / deleted) or Russian errors per field.
+export function normalizeItem(input, { requireId = true } = {}) {
+  const errors = [];
+  const id = str(input?.id);
+  if (id ? !ID_RE.test(id) : requireId) errors.push('id: латиница, цифры, «_», «:» или «-», до 80 знаков');
+  const name = str(input?.name);
+  if (!name) errors.push('название: обязательно');
+  else if (name.length > 120) errors.push('название: не длиннее 120 символов');
+  const place = str(input?.place);
+  if (place.length > 60) errors.push('место: не длиннее 60 символов');
+  const kind = pickWord(KINDS, KIND_LABEL, input?.kind, 'dish');
+  if (!kind) errors.push(`тип: ${KINDS.join(', ')}`);
+  const unit = parseUnit(input?.unit);
+  if (!unit) errors.push('единица: portion, ml, g или pcs');
+  const per = parsePer(input?.per);
+  if (!per) errors.push('на: portion или 100');
+  else if (per === '100' && unit && unit !== 'ml' && unit !== 'g') errors.push('на 100: только для единиц ml или g');
+  const nums = {};
+  for (const f of NUMERIC) {
+    const v = parseNum(input?.[f]);
+    nums[f] = null;
+    if (v === null) {
+      if (f === 'kcal') errors.push('калории: нет значения');
+    } else if (Number.isNaN(v) || v < 0 || v > ITEM_LIMITS[f]) errors.push(`${FIELD_LABEL[f]}: нужно число 0–${ITEM_LIMITS[f]}`);
+    else nums[f] = v;
+  }
+  const opt = validateOptions(input?.options, { kind: kind || 'dish' });
+  if (!opt.ok) errors.push(...opt.errors);
+  else if (kind === 'set' && !opt.options) errors.push('Набор: нет блюд (items)');
+  const source = pickWord(SOURCES, SOURCE_LABEL, input?.source, 'manual');
+  if (!source) errors.push(`источник: ${SOURCES.join(', ')}`);
+  const confidence = pickWord(CONFIDENCE, CONFIDENCE_LABEL, input?.confidence, 'medium');
+  if (!confidence) errors.push('точность: high, medium или low');
+  const note = str(input?.note);
+  if (note.length > 300) errors.push('заметка: не длиннее 300 символов');
+  const tags = str(input?.tags);
+  if (tags.length > 200) errors.push('теги: не длиннее 200 символов');
+  if (errors.length) return { ok: false, errors };
+  return {
+    ok: true,
+    item: {
+      id, name, place, kind, unit, portion: nums.portion, per, kcal: nums.kcal, protein: nums.protein, fat: nums.fat, carbs: nums.carbs,
+      defaultQty: nums.defaultQty, options: opt.options, source, confidence, note, tags, archived: yes(input?.archived),
+    },
+  };
+}
+
+// The separator of the header line (outside quotes): the most frequent of «,», «;», tab; «,» on a tie.
+function detectSep(s) {
+  const n = { ',': 0, ';': 0, '\t': 0 };
+  let q = false;
+  for (const ch of s) {
+    if (ch === '"') q = !q;
+    else if (!q && ch === '\n') break;
+    else if (!q && ch in n) n[ch]++;
+  }
+  return [';', '\t'].reduce((best, c) => (n[c] > n[best] ? c : best), ',');
+}
+
+// RFC 4180: quoted cells with "" inside, separators and line breaks in quotes, CRLF or LF, a BOM.
+// `line` is where the record starts (1-based); empty records are skipped.
+export function parseCsv(text) {
+  let s = String(text ?? '');
+  if (s.charCodeAt(0) === 0xfeff) s = s.slice(1);
+  s = s.replace(/\r\n?/g, '\n');
+  const sep = detectSep(s);
+  const rows = [];
+  let cells = [];
+  let cell = '';
+  let inQuotes = false;
+  let quoted = false;
+  let line = 1;
+  let start = 1;
+  const endCell = () => {
+    cells.push(cell);
+    cell = '';
+    quoted = false;
+  };
+  const endRow = () => {
+    endCell();
+    if (cells.some((c) => c.trim() !== '')) rows.push({ line: start, cells });
+    cells = [];
+  };
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (s[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else inQuotes = false;
+      } else {
+        if (ch === '\n') line++;
+        cell += ch;
+      }
+    } else if (ch === '"' && !quoted && !cell.trim()) {
+      inQuotes = true;
+      quoted = true;
+      cell = '';
+    } else if (ch === sep) endCell();
+    else if (ch === '\n') {
+      endRow();
+      line++;
+      start = line;
+    } else cell += ch;
+  }
+  if (cell !== '' || cells.length || quoted) endRow();
+  return { rows };
+}
+
+const HEADER_ALIAS = {
+  protein_g: 'protein', fat_g: 'fat', carbs_g: 'carbs', default_qty: 'defaultQty', 'default qty': 'defaultQty',
+  ...Object.fromEntries(CSV_COLUMNS.map((c) => [c.toLowerCase(), c])),
+};
+
+// The catalog from a CSV file: { rows: [{ line, item }], errors: [{ line, errors }] }.
+export function parseCatalogCsv(text) {
+  const { rows } = parseCsv(text);
+  if (!rows.length) return { rows: [], errors: [{ line: 1, errors: ['файл пустой'] }] };
+  const [head, ...body] = rows;
+  const keys = head.cells.map((h) => HEADER_ALIAS[str(h).toLowerCase().replace(/\s+/g, ' ')] || null);
+  const missing = ['id', 'name', 'kcal'].filter((k) => !keys.includes(k));
+  if (missing.length) return { rows: [], errors: [{ line: head.line, errors: [`в первой строке нет столбцов: ${missing.join(', ')}`] }] };
+  const out = [];
+  const errors = [];
+  const seen = new Set();
+  for (const r of body) {
+    const fields = {};
+    keys.forEach((k, j) => {
+      if (k && !has(fields, k)) fields[k] = r.cells[j] ?? '';
+    });
+    const n = normalizeItem(fields);
+    const id = str(fields.id);
+    const errs = n.ok ? [] : [...n.errors];
+    if (id && seen.has(id)) errs.push(`id ${id} уже есть выше в файле`);
+    if (id) seen.add(id);
+    if (errs.length) errors.push({ line: r.line, errors: errs });
+    else out.push({ line: r.line, item: n.item });
+  }
+  return { rows: out, errors };
+}
+
+const csvCell = (v) => {
+  const s = String(v ?? '');
+  return /[",;\t\r\n]/.test(s) || s !== s.trim() ? `"${s.replace(/"/g, '""')}"` : s;
+};
+
+function csvValue(item, col) {
+  const v = item?.[col];
+  if (col === 'options') return v ? JSON.stringify(v) : '';
+  if (col === 'archived') return v ? 'да' : '';
+  return v ?? '';
+}
+
+// The catalog as CSV (BOM, CRLF, a header of CSV_COLUMNS; options as JSON, archived «да»/empty).
+export function catalogToCsv(items) {
+  const lines = [CSV_COLUMNS.join(',')];
+  for (const it of listOf(items)) if (it && !it.deleted) lines.push(CSV_COLUMNS.map((c) => csvCell(csvValue(it, c))).join(','));
+  return '\uFEFF' + lines.join('\r\n') + '\r\n';
+}
+
+// JSON with sorted keys: the same options written in another order are the same.
+function canon(v) {
+  if (Array.isArray(v)) return `[${v.map(canon).join(',')}]`;
+  if (isObj(v)) return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(',')}}`;
+  return JSON.stringify(v ?? null);
+}
+
+function optionsKey(o, kind, dropPresets) {
+  const v = validateOptions(o, { kind });
+  let x = v.ok ? v.options : o;
+  if (dropPresets && isObj(x) && Array.isArray(x.groups)) x = x.groups.length ? { ...x, presets: [] } : null;
+  return canon(x ?? null);
+}
+
+// The CSV fields where `b` (incoming) differs from `a` (current). Presets are made in the app: an
+// incoming item without presets does not count the current item's presets as a difference.
+export function itemDiff(a, b) {
+  const noPresets = !presetsOf(b).length;
+  return CSV_COLUMNS.filter((f) => {
+    if (NUMERIC.includes(f)) {
+      const x = parseNum(a?.[f]);
+      const y = parseNum(b?.[f]);
+      return !(x === y || (Number.isNaN(x) && Number.isNaN(y)));
+    }
+    if (f === 'archived') return yes(a?.archived) !== yes(b?.archived);
+    if (f === 'options') return optionsKey(a?.options, a?.kind, noPresets) !== optionsKey(b?.options, b?.kind, false);
+    return str(a?.[f]) !== str(b?.[f]);
+  });
+}
+
+// The catalog file against what is there: new (or deleted) / the same / changed (with the fields).
+export function planCatalogImport(parsed, existing = new Map()) {
+  const add = [];
+  const same = [];
+  const changed = [];
+  for (const row of parsed.rows) {
+    const cur = existing.get(row.item.id);
+    if (!cur || cur.deleted) add.push(row);
+    else {
+      const fields = itemDiff(cur, row.item);
+      if (fields.length) changed.push({ line: row.line, item: row.item, current: cur, fields });
+      else same.push(row);
+    }
+  }
+  return { add, same, changed, errors: [...(parsed.errors || [])] };
+}
+
+// ---------------------------------------------------------------- App_FoodInbox (ChatGPT → catalog)
+
+// 'h_' + the name in Latin letters (≤ 40) + '_' + 6 hex of the name and place: the same dish from
+// the same place always gets the same id.
+export function inboxId(name, place) {
+  return `h_${slug40(name)}_${fnv1a(`${normText(name)}|${normText(place)}`).slice(0, 6)}`;
+}
+
+// One inbox row (strings as ChatGPT wrote them) → the values of a catalog item, or the reasons it is
+// refused («отклонён: » + errors.join('; ') is the caller's).
+export function normalizeFoodInbox(input) {
+  const errors = [];
+  const name = str(input?.name);
+  if (!name) errors.push('название: нет значения');
+  else if (name.length > 120) errors.push('название: длиннее 120 символов');
+  const place = str(input?.place) || 'Дом';
+  if (place.length > 60) errors.push('место: длиннее 60 символов');
+  const unit = parseUnit(input?.unit);
+  if (!unit) errors.push('единица: portion, ml, g или pcs');
+  const per = parsePer(input?.per);
+  if (!per) errors.push('на: portion или 100');
+  else if (per === '100' && unit && unit !== 'ml' && unit !== 'g') errors.push('на 100: только для ml или g');
+  const num = (raw, label, max, required) => {
+    const v = parseNum(raw);
+    if (v === null) {
+      if (required) errors.push(`${label}: нет значения`);
+      return null;
+    }
+    if (Number.isNaN(v)) errors.push(`${label}: не число`);
+    else if (v < 0 || v > max) errors.push(`${label}: вне диапазона 0–${max}`);
+    else return v;
+    return undefined;
+  };
+  const portion = num(input?.portion, 'порция', ITEM_LIMITS.portion, false);
+  const kcal = num(input?.kcal, 'калории', ITEM_LIMITS.kcal, true);
+  const protein = num(input?.protein_g, 'белки', ITEM_LIMITS.protein, true);
+  const fat = num(input?.fat_g, 'жиры', ITEM_LIMITS.fat, true);
+  const carbs = num(input?.carbs_g, 'углеводы', ITEM_LIMITS.carbs, true);
+  if ([kcal, protein, fat, carbs].every((v) => typeof v === 'number')) {
+    const est = 4 * protein + 9 * fat + 4 * carbs;
+    const ok = kcal === 0 ? est <= 20 : Math.abs(est - kcal) <= 0.15 * kcal;
+    if (!ok) errors.push(`ккал не сходятся с БЖУ (по БЖУ ≈${Math.round(est)} ккал)`);
+  }
+  if (errors.length) return { ok: false, errors };
+  return { ok: true, entry: { name, place, unit, portion, per, kcal, protein, fat, carbs, note: str(input?.comment).slice(0, 300) } };
+}
+
+const bare = (item) => {
+  const { updatedAt, deleted, ...rest } = item;
+  return rest;
+};
+
+// A normalized inbox entry against the catalog: the same name + place (ignoring case and «ё»,
+// archived items too) → that item is updated; otherwise a new 'home' item. The returned item has no
+// updatedAt — the caller stamps it (`at` is accepted for symmetry with the other rules).
+export function applyFoodInbox(items, entry, { at } = {}) {
+  const key = `${normText(entry.name)}|${normText(entry.place)}`;
+  const cur = listOf(items).find((i) => i && !i.deleted && `${normText(i.name)}|${normText(i.place)}` === key);
+  const values = {
+    name: entry.name, place: entry.place, unit: entry.unit, portion: entry.portion ?? null, per: entry.per,
+    kcal: entry.kcal, protein: entry.protein, fat: entry.fat, carbs: entry.carbs,
+    note: str(entry.note).slice(0, 300), source: 'chatgpt', confidence: 'low', archived: false,
+  };
+  if (cur) {
+    const next = { ...bare(cur), ...values };
+    return itemDiff(cur, next).length ? { action: 'update', item: next } : { action: 'same', item: bare(cur) };
+  }
+  const item = {
+    id: inboxId(entry.name, entry.place), name: entry.name, place: entry.place, kind: 'home', unit: entry.unit, portion: entry.portion ?? null,
+    per: entry.per, kcal: entry.kcal, protein: entry.protein, fat: entry.fat, carbs: entry.carbs, defaultQty: null, options: null,
+    source: 'chatgpt', confidence: 'low', note: values.note, tags: '', archived: false,
+  };
+  return { action: 'create', item };
+}

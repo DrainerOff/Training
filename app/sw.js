@@ -26,6 +26,7 @@ const SHELL = [
   './js/lib/health.js',
   './js/lib/recommend.js',
   './js/lib/nutrition.js',
+  './js/lib/food.js',
   './js/lib/report.js',
   './js/lib/pace.js',
   './js/data/db.js',
