@@ -3333,6 +3333,7 @@ textarea.nutr-instr {
 }
 .food-day .food-status-btn {
   margin-top: 0;
+}
 
 /* food catalog («Питание → Каталог еды», ui/catalog.js) */
 .food-cat__summary {
