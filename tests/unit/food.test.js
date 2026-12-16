@@ -8,7 +8,7 @@ import {
   KINDS, UNITS, CSV_COLUMNS, NO_PLACE, INBOX_ACTION,
   normText, parseNum, tagsOf, validateOptions, normalizeItem, parseCsv, parseCatalogCsv, catalogToCsv, itemDiff, planCatalogImport,
   defaultChoice, presetOf, choiceOf, checkChoice, needsConfig, entryValues, oneTapQty, quickAmounts, fmtQty, optsSummary,
-  makeEntry, recalcEntry, daySum, diarySig, diaryRecord, takeDiary, daysToClose, liveItems, rowsOf, places, searchItems,
+  makeEntry, recalcEntry, scaleEntry, daySum, diarySig, diaryRecord, takeDiary, daysToClose, liveItems, rowsOf, places, searchItems,
   frequent, morePlace, lastQty, manualId, normalizeFoodInbox, applyFoodInbox, inboxId,
 } from '../../app/js/lib/food.js';
 import { accountingDate, fnv1a } from '../../app/js/lib/nutrition.js';
@@ -136,6 +136,22 @@ test('an entry is a snapshot: name with the preset, local time, opts kept; recal
   assert.equal(recalcEntry(e, SUB).changed, false);
   assert.equal(recalcEntry(e, null), null);
   assert.equal(recalcEntry(e, { ...SUB, deleted: true }), null);
+});
+
+test('an entry whose catalog item is gone: the snapshot scaled by amount × «съел %», name and choice kept', () => {
+  const e = makeEntry(SUB, { presetId: 'my', opts: { eaten: { ranch: 50 } }, date: TODAY, at: at(16, 13, 5), id: 'fl_t1' });
+  const twice = scaleEntry(e, { qty: 2 });
+  assert.deepEqual([twice.qty, twice.kcal, twice.protein, twice.fat, twice.carbs], [2, 1924, 89.2, 73, 220.6]);
+  assert.deepEqual([twice.name, twice.opts], [e.name, e.opts]);
+  const half = scaleEntry(e, { pct: 50 });
+  assert.deepEqual([half.qty, half.kcal, half.protein, half.opts.pct, half.opts.choice], [1, 481, 22.3, 50, MY]);
+  // Back to 100 %: «pct» drops out of the opts, the values are the first ones again (to rounding).
+  const back = scaleEntry(half, { qty: 1, pct: 100 });
+  assert.deepEqual([back.kcal, back.opts], [962, e.opts]);
+  assert.equal(scaleEntry(half, { qty: 3 }).kcal, 1443, 'pct left out = as it was');
+  const unknown = scaleEntry({ ...e, protein: null, fat: undefined }, { qty: 0.5 });
+  assert.deepEqual([unknown.kcal, unknown.protein, unknown.fat], [481, null, null]);
+  assert.equal(scaleEntry({ ...e, opts: null }, { qty: 1, pct: 100 }).opts, null);
 });
 
 test('amounts in words and quick amounts', () => {

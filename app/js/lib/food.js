@@ -495,6 +495,21 @@ export function recalcEntry(entry, item) {
   return { before, after, changed: FIELDS.some((f) => before[f] !== after[f]) };
 }
 
+// An entry whose catalog item is gone: only the amount and «съел %» can change, and the snapshot is
+// scaled by (qty × pct) / (old qty × old pct). The name, place and choice stay. `pct` left out =
+// as it was.
+export function scaleEntry(entry, { qty = entry?.qty, pct } = {}) {
+  const oldPct = pctOf(entry?.opts?.pct);
+  const newPct = pct === undefined ? oldPct : pctOf(pct);
+  const q = Number(qty);
+  const base = Number(entry?.qty) * oldPct;
+  const k = base > 0 ? (q * newPct) / base : 1;
+  const values = Object.fromEntries(
+    FIELDS.map((f) => [f, entry?.[f] == null || !Number.isFinite(Number(entry[f])) ? null : round(Number(entry[f]) * k, f === 'kcal' ? 0 : 1)]),
+  );
+  return { ...entry, qty: q, opts: cleanOpts({ ...(entry?.opts || {}), pct: newPct }), ...values };
+}
+
 // ---------------------------------------------------------------- the day
 
 // The sum of live entries: kcal integer, macros 0.1, a field null when no entry has it.

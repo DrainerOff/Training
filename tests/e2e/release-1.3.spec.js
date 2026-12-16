@@ -28,7 +28,7 @@ const counts = (page) => page.evaluate(() => {
   };
 });
 
-test('update from v1.2.0 (05f067e): every record stays, database 6, nutrition works, offline start; rollback and forward again', async ({ page, context }) => {
+test('update from v1.2.0 (05f067e): every record stays, the current database, nutrition works, offline start; rollback and forward again', async ({ page, context }) => {
   const pages = await startPages();
   try {
     pages.publish(V120, '05f067e');
@@ -56,7 +56,7 @@ test('update from v1.2.0 (05f067e): every record stays, database 6, nutrition wo
     pages.publish(APP, 'v130');
     await page.reload();
     await until(page, 'v130');
-    expect(await page.evaluate(() => indexedDB.databases())).toEqual([{ name: 'trainer', version: 6 }]);
+    expect(await page.evaluate(() => indexedDB.databases())).toEqual([{ name: 'trainer', version: 7 }]);
     expect(await counts(page)).toEqual(before);
     expect(await page.evaluate(() => caches.keys())).toEqual(['trainer-v130']);
     // The setup text and the phase survived as they were.
@@ -74,10 +74,10 @@ test('update from v1.2.0 (05f067e): every record stays, database 6, nutrition wo
     await expect(page.getByRole('list', { name: 'Питание по дням' })).toContainText('3300 ккал');
     await context.setOffline(false);
 
-    // Back to v1.2.0: it opens database 6 as it is; its records intact.
+    // Back to v1.2.0: it opens the newer database as it is; its records intact.
     pages.publish(V120, '05f067e');
     await until(page, '05f067e');
-    expect(await page.evaluate(() => indexedDB.databases())).toEqual([{ name: 'trainer', version: 6 }]);
+    expect(await page.evaluate(() => indexedDB.databases())).toEqual([{ name: 'trainer', version: 7 }]);
     const back = await counts(page);
     expect({ ...back, outbox: 0 }).toEqual({ ...before, outbox: 0 });
     // Forward again: the day is still there.

@@ -61,12 +61,26 @@ async function start() {
   // Debug/test handle; harmless in production.
   window.__trainer = { store, sync, build: BUILD };
 
+  // A diary day whose accounting day is over becomes final. Cheap when there is nothing to close (no
+  // write); a failure never stops the app.
+  const closeDiaryDays = () => {
+    try {
+      store.closeDiaryDays().catch((err) => console.error(err));
+    } catch (err) {
+      console.error(err);
+    }
+  };
+  closeDiaryDays();
+
   window.addEventListener('online', () => sync.syncNow());
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') sync.syncNow();
+    if (document.visibilityState !== 'visible') return;
+    closeDiaryDays();
+    sync.syncNow();
   });
   setInterval(() => {
     if (document.visibilityState !== 'visible') return;
+    closeDiaryDays();
     const stale = Date.now() - (sync.status.lastSyncAt || 0) > 5 * 60 * 1000;
     // Records waiting for an Apps Script update are not retried every minute.
     if (store.state.outbox.size - (sync.status.waiting || 0) > 0 || stale) sync.syncNow();

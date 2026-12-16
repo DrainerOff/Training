@@ -213,7 +213,7 @@ test('update from v1.0.2: the database gains body and sleep, workouts and check-
       await page.waitForFunction(() => window.__trainer?.store.state.loaded || document.querySelector('.diag'));
     }
     expect(await page.evaluate(() => window.__trainer.build)).toBe('new1');
-    expect(await page.evaluate(() => indexedDB.databases())).toEqual([{ name: 'trainer', version: 6 }]);
+    expect(await page.evaluate(() => indexedDB.databases())).toEqual([{ name: 'trainer', version: 7 }]);
     expect(await page.evaluate(() => ({ sets: window.__trainer.store.state.sets.size, metrics: window.__trainer.store.state.metrics.size }))).toEqual(before);
 
     await page.locator('.tabbar').getByRole('button', { name: 'Тело' }).click();
@@ -242,7 +242,7 @@ test('update from v1.0.2: the database gains body and sleep, workouts and check-
       await page.waitForFunction(() => window.__trainer?.store.state.loaded || document.querySelector('.diag'));
     }
     expect(await page.evaluate(() => window.__trainer.build)).toBe('bf41b45');
-    expect(await page.evaluate(() => indexedDB.databases())).toEqual([{ name: 'trainer', version: 6 }]);
+    expect(await page.evaluate(() => indexedDB.databases())).toEqual([{ name: 'trainer', version: 7 }]);
     expect(await page.evaluate(() => ({ sets: window.__trainer.store.state.sets.size, metrics: window.__trainer.store.state.metrics.size }))).toEqual(before);
     pages.publish(APP, 'new2');
     for (let i = 0; i < 5 && !(await page.evaluate(() => window.__trainer?.build === 'new2')); i++) {
