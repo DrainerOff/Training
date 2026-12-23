@@ -11,7 +11,7 @@ import { MODES, addDays } from '../lib/phase.js';
 import { FIELDS as NUTRITION_FIELDS, DAY_START_HOUR, nutritionId, applyExternal, accountingDate, parseDate as parseNutritionDate } from '../lib/nutrition.js';
 import {
   normalizeItem, validateOptions, itemDiff, withKeptPresets, manualId, oneTapQty, makeEntry, editEntry, optionsChanged, checkChoice, presetOf,
-  recalcEntry, daySum, diarySig, diaryRecord, takeDiary, daysToClose,
+  recalcEntry, daySum, diarySig, diaryRecord, takeDiary, daysToClose, resolveParts, makeSet,
 } from '../lib/food.js';
 
 export const ENTITIES = ['sessions', 'sets', 'metrics', 'records', 'exercises', 'body', 'sleep', 'phases', 'nutrition', 'nutritionGoals', 'foodItems', 'foodLog'];
@@ -967,6 +967,57 @@ export function createStore(adapter, { now = () => Date.now() } = {}) {
     return { entry, action: actions[day] };
   }
 
+  // The rows of a set's parts by the current catalog; a part that cannot be eaten now stops it all.
+  function setRows(parts) {
+    const { rows, missing } = resolveParts(parts, state.foodItems);
+    if (missing.length) {
+      throw fail([...new Set(missing)].map((id) => {
+        const item = state.foodItems.get(id);
+        return `«${item?.name || id}»: ${item && !item.deleted ? 'варианты изменились' : 'нет в каталоге'}`;
+      }));
+    }
+    return rows;
+  }
+
+  // One tap on a set: an ordinary entry per part and the day, in one write. The times differ by 1 ms
+  // to keep the order of the parts.
+  async function addFoodSet({ parts, date = null } = {}) {
+    const at = now();
+    const day = date == null ? foodToday(at) : parseNutritionDate(date, foodToday(at));
+    if (!day) throw new Error('Неверная дата');
+    const rows = setRows(parts);
+    if (!rows.length) throw new Error('В наборе нет блюд');
+    const entries = rows.map(({ item, presetId, qty, opts }, i) => ({
+      ...makeEntry(item, { qty: checkAmount(qty), opts, presetId, date: day, at: at + i }), updatedAt: at, deleted: false,
+    }));
+    const actions = await saveFood(entries);
+    return { entries, action: actions[day] };
+  }
+
+  // A saved set: a new one or an edit of set `id` (its tags and note stay).
+  async function saveFoodSet({ id = null, name, place, parts } = {}) {
+    if (id != null) liveSet(id);
+    if (!((parts || []).length >= 2)) throw new Error('В наборе нужно хотя бы 2 блюда');
+    setRows(parts);
+    return saveFoodItem(makeSet({ name, place, parts }, state.foodItems), { id });
+  }
+
+  function liveSet(id) {
+    const item = state.foodItems.get(id);
+    if (!item || item.deleted || item.kind !== 'set') throw new Error('Набор не найден');
+    return item;
+  }
+
+  // The diary keeps what was eaten from it.
+  async function setFoodSetDeleted(id, deleted) {
+    const item = state.foodItems.get(id);
+    if (item?.kind !== 'set') throw new Error('Набор не найден');
+    if (!!item.deleted === !!deleted) return item;
+    const rec = { ...item, deleted: !!deleted, updatedAt: stamp(item) };
+    await save('foodItems', [rec]);
+    return rec;
+  }
+
   // The amount sheet of a diary row (lib/food.js editEntry): the amount and «съел %» scale the
   // snapshot; other options make it again by the current catalog element (and are checked); the name
   // and place stay what was eaten. `opts` left out = as they were.
@@ -994,6 +1045,19 @@ export function createStore(adapter, { now = () => Date.now() } = {}) {
     const rec = { ...entry, deleted, updatedAt: stamp(entry) };
     await saveFood([rec]);
     return rec;
+  }
+
+  // Several entries at once («Отменить» of a set), in one write; those already so are left alone.
+  // → the entries that changed
+  async function setFoodsDeleted(ids, deleted) {
+    const entries = [...new Set(ids)].map((id) => {
+      const entry = state.foodLog.get(id);
+      if (!entry) throw new Error('Записи нет в дневнике');
+      return entry;
+    });
+    const recs = entries.filter((e) => !!e.deleted !== deleted).map((e) => ({ ...e, deleted, updatedAt: stamp(e) }));
+    if (recs.length) await saveFood(recs);
+    return recs;
   }
 
   // «Пересчитать по каталогу»: entries of the date whose values differ from the current catalog get
@@ -1360,6 +1424,11 @@ export function createStore(adapter, { now = () => Date.now() } = {}) {
     updateFood,
     deleteFood: (id) => setFoodDeleted(id, true),
     restoreFood: (id) => setFoodDeleted(id, false),
+    addFoodSet,
+    deleteFoods: (ids) => setFoodsDeleted(ids, true),
+    restoreFoods: (ids) => setFoodsDeleted(ids, false),
+    saveFoodSet,
+    setFoodSetDeleted,
     recalcDay,
     closeFoodDay: (date) => setDayStatus(date, 'final'),
     openFoodDay: (date) => setDayStatus(date, 'draft'),

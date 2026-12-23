@@ -11,7 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createStore } from '../../app/js/data/store.js';
 import { memoryAdapter, idbAdapter, STORES, DB_VERSION } from '../../app/js/data/db.js';
-import { parseCatalogCsv, planCatalogImport } from '../../app/js/lib/food.js';
+import { parseCatalogCsv, planCatalogImport, catalogToCsv, pickSets } from '../../app/js/lib/food.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const CSV = fs.readFileSync(path.join(ROOT, 'tests/fixtures/synthetic/food-catalog.csv'), 'utf8');
@@ -637,6 +637,137 @@ test('a failed write leaves nothing: neither the entry nor its day', async () =>
   adapter.fail = false;
   await store.addFood({ itemId: 'st_pure' });
   assert.equal(day(store).kcal, 692);
+});
+
+// The set of the sandwich bar and the canteen, as the picker gives it.
+const LUNCH = [{ itemId: 'st_kiev', qty: 1, opts: null }, { itemId: 'st_pure', qty: 2, opts: null }, { itemId: 'st_lula', qty: 1, opts: null }];
+
+test('a set in one tap: an entry per part and the day in one write; the order kept; «Отменить» puts the day back', async () => {
+  const { store, adapter, tick } = await setup();
+  await store.addFood({ itemId: 'bg_cola' });
+  const before = values(day(store));
+  tick(60000);
+  adapter.writes.length = 0;
+  const { entries, action } = await store.addFoodSet({ parts: [...LUNCH, { itemId: 'sw_sub', qty: 1, opts: { preset: 'my', pct: 50 } }] });
+  assert.equal(action, 'update');
+  assert.equal(adapter.writes.length, 1, 'one transaction');
+  assert.deepEqual(stores(adapter.writes[0]), ['foodLog', 'foodLog', 'foodLog', 'foodLog', 'nutrition', 'outbox', 'outbox', 'outbox', 'outbox', 'outbox']);
+  assert.deepEqual(entries.map((e) => e.at - entries[0].at), [0, 1, 2, 3]);
+  assert.equal(entries[0].at, at(16, 13, 6));
+  assert.deepEqual(entries.map((e) => [e.name, e.qty, e.kcal, e.date, e.time, e.deleted]), [
+    ['Котлета по-киевски', 1, 512, TODAY, '13:06', false], ['Картофельное пюре', 2, 360, TODAY, '13:06', false], ['Люля-кебаб из курицы', 1, 300, TODAY, '13:06', false],
+    ['Сэндвич Курица терияки · Мой саб', 1, 1020, TODAY, '13:06', false],
+  ]);
+  assert.deepEqual(store.foodEntries(TODAY).slice(1).map((e) => e.id), entries.map((e) => e.id));
+  assert.equal(day(store).kcal, 210 + 512 + 360 + 300 + 1020);
+
+  // «Отменить»: one write; again nothing; one of them already deleted is skipped.
+  const ids = entries.map((e) => e.id);
+  tick(1000);
+  await store.deleteFood(ids[0]);
+  adapter.writes.length = 0;
+  assert.deepEqual((await store.deleteFoods(ids)).map((e) => e.id), ids.slice(1));
+  assert.equal(adapter.writes.length, 1);
+  assert.deepEqual(values(day(store)), before);
+  assert.deepEqual(await store.deleteFoods(ids), []);
+  assert.equal(adapter.writes.length, 1);
+  await store.restoreFoods([...ids, ids[0]]);
+  assert.equal(adapter.writes.length, 2);
+  assert.equal(day(store).kcal, 2402);
+  assert.deepEqual(await store.restoreFoods(ids), []);
+  await assert.rejects(store.deleteFoods([ids[0], 'fl_none']), /Записи нет/);
+  assert.equal(store.state.foodLog.get(ids[0]).deleted, false);
+});
+
+test('a set as the first food of the day, on a past day and before the day start; undone, the day is gone or by hand again', async () => {
+  const { store, set, tick } = await setup();
+  const r = await store.addFoodSet({ parts: LUNCH });
+  assert.equal(r.action, 'create');
+  await store.deleteFoods(r.entries.map((e) => e.id));
+  assert.equal(day(store).deleted, true);
+  // A day by hand replaced by the diary comes back by hand.
+  await store.saveNutrition({ date: '2026-12-14', kcal: 2500, protein: 150, fat: 80, carbs: 250, status: 'final' });
+  tick(1000);
+  const past = await store.addFoodSet({ parts: LUNCH, date: '2026-12-14' });
+  assert.equal(past.action, 'conflict');
+  assert.deepEqual(past.entries.map((e) => e.date), ['2026-12-14', '2026-12-14', '2026-12-14']);
+  await store.takeDiaryDay('2026-12-14');
+  await store.deleteFoods(past.entries.map((e) => e.id));
+  assert.deepEqual([day(store, '2026-12-14').source, day(store, '2026-12-14').kcal], ['manual', 2500]);
+  set(at(17, 2));
+  assert.equal((await store.addFoodSet({ parts: LUNCH })).entries[0].date, TODAY);
+});
+
+test('a set that cannot be written writes nothing: a part gone, a choice missing, a wrong amount or date, a failed write', async () => {
+  const { store, adapter } = await setup();
+  await store.addFood({ itemId: 'st_kiev' });
+  const count = adapter.writes.length;
+  const before = { log: new Map(store.state.foodLog), day: day(store), outbox: new Map(store.state.outbox) };
+  const untouched = () => {
+    assert.deepEqual(new Map(store.state.foodLog), before.log);
+    assert.equal(store.foodEntries(TODAY).length, 1);
+    assert.equal(day(store), before.day);
+    assert.deepEqual(new Map(store.state.outbox), before.outbox);
+  };
+  await assert.rejects(store.addFoodSet({ parts: [...LUNCH, { itemId: 'nope', qty: 1, opts: null }] }), /«nope»: нет в каталоге/);
+  await assert.rejects(store.addFoodSet({ parts: [...LUNCH, { itemId: 'sw_sub', qty: 1, opts: null }] }), /«Сэндвич Курица терияки»: варианты изменились/);
+  await assert.rejects(store.addFoodSet({ parts: [LUNCH[0], { ...LUNCH[1], qty: 0 }] }), /Количество/);
+  await assert.rejects(store.addFoodSet({ parts: LUNCH, date: '32.13.2026' }), /Неверная дата/);
+  await assert.rejects(store.addFoodSet({ parts: [] }), /нет блюд/);
+  untouched();
+  adapter.fail = true;
+  await assert.rejects(store.addFoodSet({ parts: LUNCH }), /диск занят/);
+  untouched();
+  assert.equal(adapter.writes.length, count);
+  adapter.fail = false;
+  // An archived dish can still be eaten.
+  await store.archiveFoodItem('st_lula');
+  assert.equal((await store.addFoodSet({ parts: LUNCH })).entries.length, 3);
+  const deleted = { ...store.state.foodItems.get('st_lula'), deleted: true, updatedAt: at(17, 1) };
+  await store.applyRemote({ foodItems: [deleted] });
+  await assert.rejects(store.addFoodSet({ parts: LUNCH }), /«Люля-кебаб из курицы»: нет в каталоге/);
+});
+
+test('a saved set: from the diary, edited keeping id, tags and note, deleted and back; the diary does not change; CSV out and in', async () => {
+  const { store, adapter, tick } = await setup();
+  await store.addFoodSet({ parts: LUNCH });
+  tick(60000);
+  const pick = () => pickSets(store.state.foodLog, store.state.foodItems, { now: at(16, 14) });
+  const [h] = pick().history;
+  assert.deepEqual(h.parts, LUNCH);
+  adapter.writes.length = 0;
+  const s = await store.saveFoodSet({ name: 'Обед', place: h.place, parts: h.parts });
+  assert.equal(adapter.writes.length, 1);
+  assert.deepEqual([s.id, s.kind, s.kcal, s.protein, s.confidence, s.source, s.deleted], ['u_obed', 'set', 1172, 64.1, 'medium', 'manual', false]);
+  assert.deepEqual(pick().saved.map((x) => [x.item.id, x.count]), [['u_obed', 1]]);
+  assert.deepEqual(pick().history, []);
+
+  await store.saveFoodItem({ tags: 'после зала', note: 'заметка' }, { id: s.id });
+  const edited = await store.saveFoodSet({ id: s.id, name: 'Обед 2', place: '', parts: LUNCH.slice(0, 2) });
+  assert.deepEqual([edited.id, edited.name, edited.place, edited.tags, edited.note, edited.kcal, edited.options.items.length], [s.id, 'Обед 2', '', 'после зала', 'заметка', 872, 2]);
+
+  const csv = parseCatalogCsv(catalogToCsv(store.state.foodItems));
+  assert.deepEqual(csv.errors, []);
+  assert.equal(planCatalogImport(csv, store.state.foodItems).same.length, 14);
+  const other = createStore(memoryAdapter(), { now: () => at(16, 14) });
+  await other.load();
+  await other.importFoodCatalog(csv.rows.map((r) => r.item));
+  assert.deepEqual(other.state.foodItems.get(s.id).options, edited.options);
+
+  const log = new Map(store.state.foodLog);
+  const kcal = day(store).kcal;
+  assert.equal((await store.setFoodSetDeleted(s.id, true)).deleted, true);
+  assert.deepEqual(pick().saved, []);
+  await assert.rejects(store.saveFoodSet({ id: s.id, name: 'Обед', place: '', parts: LUNCH }), /Набор не найден/);
+  assert.equal((await store.setFoodSetDeleted(s.id, false)).deleted, false);
+  assert.equal(pick().saved.length, 1);
+  assert.deepEqual([new Map(store.state.foodLog), day(store).kcal], [log, kcal]);
+
+  await assert.rejects(store.saveFoodSet({ name: 'Одно', place: '', parts: LUNCH.slice(0, 1) }), /В наборе нужно хотя бы 2 блюда/);
+  await assert.rejects(store.saveFoodSet({ name: 'Т', place: '', parts: [...LUNCH, { itemId: 'nope', qty: 1 }] }), /«nope»: нет в каталоге/);
+  await assert.rejects(store.saveFoodSet({ id: 'st_kiev', name: 'Т', place: '', parts: LUNCH }), /Набор не найден/);
+  await assert.rejects(store.setFoodSetDeleted('st_kiev', true), /Набор не найден/);
+  assert.equal(store.state.foodItems.get('st_kiev').kind, 'dish');
 });
 
 test('backup: the catalog and the diary go out and come back; a phone loads them again from its storage', async () => {

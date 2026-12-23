@@ -489,6 +489,39 @@ test('rows pasted into App_FoodCatalog with the words the app\'s CSV import take
   }
 });
 
+test('a saved set and what was eaten from it: the sheet takes them, a second phone gets the same set; deleted, it goes there too', async () => {
+  const { gas, token } = setup();
+  let clock = Date.UTC(2026, 11, 10, 9, 0);
+  const now = () => (clock += 17);
+  const phone = async () => {
+    const store = createStore(memoryAdapter(), { now });
+    await store.load();
+    await store.setKV({ sync: { url: 'https://example/exec', token } });
+    const sync = createSync(store, { transport: async (_u, p) => gas.post(JSON.parse(JSON.stringify(p))), now });
+    return { store, sync };
+  };
+  const a = await phone();
+  await a.store.importFoodCatalog([item({ options: OPTIONS }), item({ id: 'kafe_mors', name: 'Морс тестовый', kind: 'drink', unit: 'ml', portion: null, per: '100', kcal: 41, defaultQty: 500 })]);
+  const parts = [{ itemId: 'kafe_bulka_shnitsel', qty: 1, opts: { preset: 'my' } }, { itemId: 'kafe_mors', qty: 330, opts: null }];
+  const set = await a.store.saveFoodSet({ name: 'Обед тестовый', place: 'Кафе «Булка»', parts });
+  const { entries } = await a.store.addFoodSet({ parts: set.options.items });
+  await a.sync.syncNow();
+  assert.deepEqual([a.sync.status.state, a.sync.status.error, a.store.state.outbox.size], ['idle', null, 0]);
+  const row = byId(rows(gas, 'App_FoodCatalog')).get(set.id);
+  assert.deepEqual([row.kind, row.kcal, JSON.parse(row.options)], ['set', set.kcal, set.options]);
+  assert.deepEqual(rows(gas, 'App_FoodLog').map((r) => r.item_id), ['kafe_bulka_shnitsel', 'kafe_mors'], 'the diary has the dishes, not the set');
+
+  const b = await phone();
+  await b.sync.syncNow();
+  assert.deepEqual(b.store.state.foodItems.get(set.id), set);
+  assert.deepEqual(entries.map((e) => b.store.state.foodLog.get(e.id)), entries);
+  await a.store.setFoodSetDeleted(set.id, true);
+  await a.sync.syncNow();
+  assert.equal(a.store.state.outbox.size, 0);
+  await b.sync.syncNow();
+  assert.equal(b.store.state.foodItems.get(set.id).deleted, true);
+});
+
 // The same rows through the app (lib/food.js, for a paste in the app) and through the script (the
 // inbox): the same texts, ids, actions and catalog, so either way a dish ends up as one element.
 const SAME_ROWS = [

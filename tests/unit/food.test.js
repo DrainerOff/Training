@@ -10,8 +10,9 @@ import {
   defaultChoice, presetOf, choiceOf, checkChoice, needsConfig, entryValues, oneTapQty, quickAmounts, fmtQty, optsSummary,
   makeEntry, editEntry, optionsChanged, recalcEntry, scaleEntry, daySum, diarySig, diaryRecord, takeDiary, daysToClose, liveItems, rowsOf, places, searchItems,
   frequent, morePlace, lastQty, manualId, normalizeFoodInbox, applyFoodInbox, inboxId,
+  resolveParts, partsValues, setsFromLog, savedSets, pickSets, searchSets, setTitle, makeSet, afterGym, gymBoost, topUp,
 } from '../../app/js/lib/food.js';
-import { accountingDate, fnv1a } from '../../app/js/lib/nutrition.js';
+import { accountingDate, fnv1a, targets } from '../../app/js/lib/nutrition.js';
 
 const TODAY = '2026-12-16';
 const H = 3600000;
@@ -553,4 +554,353 @@ test('ChatGPT inbox: the same name and place (case, «ё») updates that item, k
   assert.equal(applyFoodInbox([{ ...cur, deleted: true }], entry, { at: 4000 }).action, 'create');
   assert.equal(inboxId('Сырники Тёплые', 'Дом'), inboxId('сырники теплые', 'дом'));
   assert.ok(inboxId('Очень длинное название домашнего блюда для проверки', 'Дом').length <= 2 + 40 + 1 + 6);
+});
+
+// ---------------------------------------------------------------- sets, «после зала», «Чем добрать»
+
+const MIN = 60000;
+const PLACE = 'Лавровый двор';
+const PURE = item({ id: 'ld_pure', name: 'Картофельное пюре', place: PLACE, kcal: 180, protein: 4, fat: 6, carbs: 27, confidence: 'high' });
+const LULA = item({ id: 'ld_lula', name: 'Люля-кебаб', place: PLACE, kcal: 300, protein: 31, fat: 18, carbs: 2 });
+const COLA = item({ id: 'kt_cola', name: 'Кола', place: 'Кафе Тест', kind: 'drink', unit: 'ml', per: '100', kcal: 42, protein: 0, fat: 0, carbs: 10.6, defaultQty: 500 });
+const ROUGH = item({ id: 'kt_rough', name: 'Салат на глаз', place: 'Кафе Тест', kcal: 200, protein: 8, confidence: 'low' });
+const MENU = [KIEV, PURE, LULA, SUB, COLA, ROUGH];
+const NOON = at(16, 13);
+// An entry as the store writes it: the accounting date of its time, the place of the element.
+let seq = 0;
+const eat = (it, when, { qty, opts, presetId, ...extra } = {}) => ({ ...makeEntry(it, { qty, opts, presetId, at: when, id: `fl_s${seq++}` }), deleted: false, updatedAt: when, ...extra });
+const setNames = (list) => list.map((s) => s.parts.map((p) => p.itemId).join('+'));
+const savedSet = (id, x, items = MENU, over = {}) => item({ id, ...makeSet(x, items), ...over });
+
+test('parts of a set: resolved by the current catalog; archived fits, deleted, a set and a choice that no longer fits are missing', () => {
+  const items = [KIEV, { ...PURE, archived: true }, { ...LULA, deleted: true }, SUB];
+  const r = resolveParts([
+    { itemId: 'ld_kiev', qty: 2, opts: null }, { itemId: 'ld_pure', qty: 1, opts: null }, { itemId: 'ld_lula', qty: 1, opts: null }, { itemId: 'nope', qty: 1, opts: null },
+    { itemId: 'kt_sub', qty: 1, opts: { choice: { sauce: ['gone'] } } },
+    { itemId: 'kt_sub', qty: 1, opts: { choice: MY, preset: 'my', pct: 50, eaten: { ranch: 50 } } },
+    { itemId: 'kt_sub', qty: 1, opts: { choice: MY, preset: 'old' } },
+  ], items);
+  assert.deepEqual(r.rows.map((x) => [x.item.id, x.presetId, x.qty, x.opts]), [
+    ['ld_kiev', null, 2, null], ['ld_pure', null, 1, null],
+    ['kt_sub', 'my', 1, { choice: MY, preset: 'my' }], ['kt_sub', null, 1, { choice: MY }],
+  ]);
+  assert.deepEqual(r.missing, ['ld_lula', 'nope', 'kt_sub']);
+  assert.deepEqual(resolveParts(r.rows.map((x) => ({ itemId: x.item.id, qty: x.qty, opts: x.opts })), new Map(items.map((i) => [i.id, i]))).rows, r.rows, 'a Map; the same again');
+  const s = savedSet('s1', { name: 'Обед', place: PLACE, parts: [{ itemId: 'ld_kiev', qty: 1 }, { itemId: 'ld_pure', qty: 1 }] });
+  assert.deepEqual(resolveParts([{ itemId: 's1', qty: 1, opts: null }], [...MENU, s]), { rows: [], missing: ['s1'] });
+  assert.deepEqual(resolveParts(null, items), { rows: [], missing: [] });
+});
+
+test('values of parts: the sum of what the entries would be; low when a part is a rough estimate; the title', () => {
+  const { rows } = resolveParts([{ itemId: 'ld_kiev', qty: 1 }, { itemId: 'kt_sub', qty: 1, opts: { preset: 'my' } }, { itemId: 'kt_cola', qty: 330 }], MENU);
+  assert.deepEqual(partsValues(rows), { kcal: 512 + 1020 + 139, protein: 70.6, fat: 72.4, carbs: 164, count: 3, low: false });
+  const low = resolveParts([{ itemId: 'ld_kiev', qty: 1 }, { itemId: 'kt_rough', qty: 1 }], MENU).rows;
+  assert.deepEqual(partsValues(low), { kcal: 712, protein: 33, fat: 30, carbs: 18, count: 2, low: true });
+  assert.equal(setTitle(PLACE, rows.slice(0, 2)), 'Лавровый двор: Котлета по-киевски + Саб с индейкой · Мой');
+  assert.equal(setTitle('', low), 'Котлета по-киевски + Салат на глаз');
+});
+
+test('sets of the diary: the cutlet, the puree and the kebab eaten together once', () => {
+  const log = [eat(LULA, NOON + 2 * MIN), eat(KIEV, NOON), eat(PURE, NOON + MIN), eat(COLA, NOON + 3 * MIN)];
+  const [s, ...rest] = setsFromLog(new Map(log.map((e) => [e.id, e])), new Map(MENU.map((i) => [i.id, i])), { now: NOON + H });
+  assert.equal(rest.length, 0);
+  assert.equal(s.place, PLACE);
+  assert.deepEqual(s.parts, [{ itemId: 'ld_kiev', qty: 1, opts: null }, { itemId: 'ld_pure', qty: 1, opts: null }, { itemId: 'ld_lula', qty: 1, opts: null }]);
+  assert.deepEqual(s.rows.map((r) => [r.item.id, r.presetId, r.qty, r.opts]), [['ld_kiev', null, 1, null], ['ld_pure', null, 1, null], ['ld_lula', null, 1, null]]);
+  assert.deepEqual([s.count, s.last, typeof s.key], [1, NOON + 2 * MIN, 'string']);
+  assert.deepEqual(Object.keys(s).sort(), ['count', 'key', 'last', 'parts', 'place', 'rows', 'score']);
+  assert.equal(partsValues(s.rows).kcal, 992);
+});
+
+test('sets of the diary: the window is 30:00 from the first entry, not a chain', () => {
+  const sets = (...times) => setNames(setsFromLog([KIEV, PURE, LULA].slice(0, times.length).map((x, i) => eat(x, NOON + times[i])), MENU, { now: NOON + 3 * H }));
+  assert.deepEqual(sets(0, 30 * MIN), ['ld_kiev+ld_pure']);
+  assert.deepEqual(sets(0, 30 * MIN + 1000), []);
+  assert.deepEqual(sets(0, 20 * MIN, 40 * MIN), ['ld_kiev+ld_pure'], '20 minutes from the second, 40 from the first');
+  assert.deepEqual(sets(0, 31 * MIN, 50 * MIN), ['ld_pure+ld_lula'], 'the next entry starts a new group');
+  assert.deepEqual(setNames(setsFromLog([eat(KIEV, NOON), eat(PURE, NOON + 40 * MIN)], MENU, { now: NOON + 3 * H, windowMin: 40 })), ['ld_kiev+ld_pure']);
+});
+
+test('sets of the diary: another place, no place, deleted, later than now, filled in later, the day start', () => {
+  const now = NOON + H;
+  const none = (...log) => assert.deepEqual(setsFromLog(log, MENU, { now }), []);
+  none(eat(KIEV, NOON), eat(COLA, NOON));
+  none(eat(KIEV, NOON, { place: '' }), eat(PURE, NOON, { place: '' }));
+  none(eat(KIEV, NOON), eat(PURE, NOON, { deleted: true }));
+  none(eat(KIEV, now), eat(PURE, now + 1));
+  none(eat(KIEV, NOON, { date: '2026-12-15' }), eat(PURE, NOON, { date: '2026-12-15' }));
+  // «ё», case and quotes of the place do not matter.
+  assert.equal(setsFromLog([eat(KIEV, NOON, { place: 'Кафе «Ёлка»' }), eat(PURE, NOON, { place: 'кафе елка' })], MENU, { now }).length, 1);
+  // 06:50 and 07:05 are two accounting days; at 05:00 as the day start, one.
+  const early = [eat(KIEV, at(16, 6, 50)), eat(PURE, at(16, 7, 5))];
+  assert.deepEqual(setsFromLog(early, MENU, { now }), []);
+  assert.equal(setsFromLog(early.map((e) => ({ ...e, date: TODAY })), MENU, { now, dayStart: 5 }).length, 1);
+  // Midnight inside one accounting day splits nothing.
+  assert.equal(setsFromLog([eat(KIEV, at(16, 23, 50)), eat(PURE, at(17, 0, 10))], MENU, { now: at(17, 1) }).length, 1);
+});
+
+test('sets of the diary: the same dish twice is one part with both amounts; one dish or eleven are no set', () => {
+  const now = NOON + H;
+  const [s] = setsFromLog([eat(KIEV, NOON), eat(PURE, NOON + 1, { qty: 0.5 }), eat(KIEV, NOON + 2)], MENU, { now });
+  assert.deepEqual(s.parts.map((p) => [p.itemId, p.qty]), [['ld_kiev', 2], ['ld_pure', 0.5]]);
+  assert.deepEqual(setsFromLog([eat(KIEV, NOON), eat(KIEV, NOON + 1)], MENU, { now }), []);
+  const many = Array.from({ length: 11 }, (_, i) => item({ id: `kt_n${i}`, name: `Блюдо ${i}`, place: 'Кафе Тест', kcal: 100 }));
+  assert.equal(setsFromLog(many.slice(0, 10).map((x, i) => eat(x, NOON + i)), many, { now }).length, 1);
+  assert.equal(setsFromLog(many.map((x, i) => eat(x, NOON + i)), many, { now }).length, 0);
+});
+
+test('sets of the diary: an archived or deleted dish, or a choice that no longer fits, takes the group away', () => {
+  const now = NOON + H;
+  const log = [eat(KIEV, NOON), eat(PURE, NOON + 1), eat(LULA, NOON + 2)];
+  const change = (patch) => MENU.map((i) => (i.id === 'ld_lula' ? { ...i, ...patch } : i));
+  assert.equal(setsFromLog(log, MENU, { now }).length, 1);
+  assert.deepEqual(setsFromLog(log, change({ archived: true }), { now }), []);
+  assert.deepEqual(setsFromLog(log, change({ deleted: true }), { now }), []);
+  const sub = [eat(SUB, NOON, { presetId: 'my' }), eat(COLA, NOON + 1)];
+  const noRanch = { ...SUB, options: { groups: SUB.options.groups.map((g) => (g.id === 'sauce' ? { ...g, options: g.options.filter((o) => o.id !== 'ranch') } : g)), presets: [] } };
+  assert.equal(setsFromLog(sub, MENU, { now }).length, 1);
+  assert.deepEqual(setsFromLog(sub, [COLA, noRanch], { now }), []);
+});
+
+test('sets of the diary: the choice and the preset are taken, «съел 50%» is not; other options are another set', () => {
+  const now = NOON + 3 * H;
+  const half = [eat(SUB, NOON, { presetId: 'my', opts: { pct: 50, eaten: { ranch: 25 } } }), eat(COLA, NOON + 1)];
+  const [s] = setsFromLog(half, MENU, { now });
+  assert.deepEqual(s.parts, [{ itemId: 'kt_sub', qty: 1, opts: { choice: MY, preset: 'my' } }, { itemId: 'kt_cola', qty: 500, opts: null }]);
+  assert.equal(partsValues(s.rows).kcal, 1230);
+  // The same sub twice, one half eaten: one part; a plain sub next to it is another part.
+  const [two] = setsFromLog([...half, eat(SUB, NOON + 2, { presetId: 'my' }), eat(SUB, NOON + 3)], MENU, { now });
+  assert.deepEqual(two.parts.map((p) => [p.itemId, p.qty, p.opts?.preset ?? null]), [['kt_sub', 2, 'my'], ['kt_cola', 500, null], ['kt_sub', 1, null]]);
+  const day2 = [eat(SUB, NOON - DAY), eat(COLA, NOON - DAY)];
+  assert.equal(setsFromLog([...half, ...day2], MENU, { now }).length, 2);
+});
+
+test('sets of the diary: equal meals add up whatever the amounts; the latest gives amounts and order; time of day, count and date rank them', () => {
+  const now = at(16, 13);
+  const lunch = [
+    eat(KIEV, now - 2 * DAY), eat(PURE, now - 2 * DAY + MIN),
+    eat(PURE, now - DAY, { qty: 2 }), eat(KIEV, now - DAY + MIN),
+  ];
+  const [s] = setsFromLog(lunch, MENU, { now });
+  assert.deepEqual([s.count, s.score, s.last], [2, 6, now - DAY + MIN]);
+  assert.deepEqual(s.parts.map((p) => [p.itemId, p.qty]), [['ld_pure', 2], ['ld_kiev', 1]]);
+  assert.equal(setsFromLog(lunch.slice(0, 2), MENU, { now })[0].key, s.key, 'the key does not depend on the amounts and the order');
+  // Three times at 20:00 (score 3) against twice at lunch (score 6).
+  const dinner = [1, 2, 3].flatMap((d) => [eat(LULA, at(16, 20) - d * DAY), eat(PURE, at(16, 20) - d * DAY + 1)]);
+  assert.deepEqual(setNames(setsFromLog([...dinner, ...lunch], MENU, { now })), ['ld_pure+ld_kiev', 'ld_lula+ld_pure']);
+  assert.deepEqual(setNames(setsFromLog([...dinner, ...lunch], MENU, { now: at(16, 20) })), ['ld_lula+ld_pure', 'ld_pure+ld_kiev']);
+  assert.equal(setsFromLog([...dinner, ...lunch], MENU, { now, limit: 1 }).length, 1);
+  // Equal scores and counts: the latest first.
+  const apart = [eat(LULA, now - 3 * DAY), eat(PURE, now - 3 * DAY), eat(KIEV, now - 2 * DAY), eat(PURE, now - 2 * DAY)];
+  assert.deepEqual(setNames(setsFromLog(apart, MENU, { now })), ['ld_kiev+ld_pure', 'ld_lula+ld_pure']);
+});
+
+test('sets of the diary: 60 days; a meal across the edge is left out whole', () => {
+  const now = at(16, 13);
+  const edge = now - 60 * DAY;
+  const n = (...log) => setNames(setsFromLog(log, MENU, { now }));
+  assert.deepEqual(n(eat(KIEV, edge), eat(PURE, edge + MIN)), ['ld_kiev+ld_pure']);
+  assert.deepEqual(n(eat(KIEV, edge - 1), eat(PURE, edge + MIN), eat(LULA, edge + MIN)), []);
+  assert.equal(setsFromLog([eat(KIEV, edge - DAY), eat(PURE, edge - DAY)], MENU, { now, days: 90 }).length, 1);
+});
+
+test('saved sets: values and missing parts by the current catalog, ranked by the diary; the same set of the diary is not offered twice', () => {
+  const now = at(16, 14);
+  const parts = (...ids) => ids.map((itemId) => ({ itemId, qty: 1, opts: null }));
+  const lunch = savedSet('s_lunch', { name: 'Обед', place: 'Где угодно', parts: parts('ld_pure', 'ld_kiev') });
+  const other = savedSet('s_other', { name: 'Аперитив', place: '', parts: parts('kt_cola', 'kt_rough') });
+  const meat = savedSet('s_meat', { name: 'Мясное', place: PLACE, parts: parts('ld_kiev', 'ld_lula', 'ld_pure') });
+  const items = [...MENU, lunch, other, meat, { ...lunch, id: 's_arch', archived: true }, { ...lunch, id: 's_del', deleted: true }];
+  const log = [eat(KIEV, NOON - DAY), eat(PURE, NOON - DAY), eat(KIEV, NOON), eat(PURE, NOON, { qty: 2 }), eat(LULA, NOON - 2 * DAY), eat(PURE, NOON - 2 * DAY)];
+  const list = savedSets(items, log, { now });
+  assert.deepEqual(list.map((s) => [s.item.id, s.count, s.missing.length, s.rows.length]), [['s_lunch', 2, 0, 2], ['s_other', 0, 0, 2], ['s_meat', 0, 0, 3]]);
+  assert.deepEqual(Object.keys(list[0]).sort(), ['count', 'item', 'missing', 'rows', 'score']);
+  assert.ok(Math.abs(list[0].score - 2 * (1 + 2 * (2 / 3))) < 1e-9);
+  const pick = pickSets(log, items, { now, limit: 1 });
+  assert.deepEqual(pick.saved, list);
+  assert.deepEqual(setNames(pick.history), ['ld_lula+ld_pure'], 'filtered before the limit');
+  assert.deepEqual(setNames(pickSets(log, MENU, { now }).history), ['ld_kiev+ld_pure', 'ld_lula+ld_pure']);
+  // The current values, not the saved ones.
+  const dearer = items.map((i) => (i.id === 'ld_pure' ? { ...i, kcal: 200 } : i));
+  assert.deepEqual([lunch.kcal, partsValues(savedSets(dearer, log, { now })[0].rows).kcal], [692, 712]);
+  // The kebab is gone: what is left of «Мясное» is not «Обед» — it neither counts nor hides that meal.
+  const gone = [...MENU.map((i) => (i.id === 'ld_lula' ? { ...i, deleted: true } : i)), meat];
+  const p = pickSets(log, gone, { now });
+  assert.deepEqual(p.saved.map((s) => [s.missing, s.count]), [[['ld_lula'], 0]]);
+  assert.deepEqual(setNames(p.history), ['ld_kiev+ld_pure']);
+  assert.deepEqual(liveItems(items).map((i) => i.id), MENU.map((i) => i.id), 'the lists of dishes have no sets');
+});
+
+test('search of saved sets: every word in the name and place', () => {
+  const s = savedSet('s_lunch', { name: 'Обед «Ёжик»', place: PLACE, parts: [{ itemId: 'ld_kiev', qty: 1 }, { itemId: 'ld_pure', qty: 1 }] });
+  const items = [...MENU, s, { ...s, id: 's_arch', archived: true }];
+  const ids = (q) => searchSets(items, q).map((x) => x.item.id);
+  assert.deepEqual(ids('ежик лавр'), ['s_lunch']);
+  assert.deepEqual(ids('обед кафе'), []);
+  assert.deepEqual(ids('киев'), [], 'not by the dishes');
+  assert.deepEqual(ids(' '), []);
+  assert.deepEqual(searchSets(items, 'обед')[0].rows.map((r) => r.item.id), ['ld_kiev', 'ld_pure']);
+});
+
+test('makeSet: a catalog element with the sum of its parts, clean options; CSV out and in is the same', () => {
+  const x = makeSet({ name: 'Саб и кола', place: 'Кафе Тест', parts: [{ itemId: 'kt_sub', qty: 1, opts: { preset: 'my', pct: 50, eaten: { ranch: 50 } } }, { itemId: 'kt_cola', qty: 500, opts: { pct: 30 } }] }, MENU);
+  assert.deepEqual(x, {
+    name: 'Саб и кола', place: 'Кафе Тест', kind: 'set', unit: 'portion', per: 'portion', kcal: 1230, protein: 45.6, fat: 42.4, carbs: 164,
+    options: { items: [{ itemId: 'kt_sub', qty: 1, opts: { choice: MY, preset: 'my' } }, { itemId: 'kt_cola', qty: 500, opts: null }] }, source: 'manual', confidence: 'medium',
+  });
+  assert.equal(makeSet({ name: 'Т', parts: [{ itemId: 'kt_rough', qty: 1 }, { itemId: 'ld_kiev', qty: 1 }] }, MENU).confidence, 'low');
+  const s = item({ id: 's_sub', ...x });
+  const back = parseCatalogCsv(catalogToCsv([...MENU, s]));
+  assert.deepEqual(back.errors, []);
+  const { updatedAt, deleted, ...bare } = s;
+  assert.deepEqual(back.rows.at(-1).item, bare);
+  assert.equal(planCatalogImport(back, new Map([...MENU, s].map((i) => [i.id, i]))).same.length, MENU.length + 1);
+});
+
+test('after the gym: 3 hours from the end, the same accounting day, a finished live workout, not an imported old one', () => {
+  const end = at(16, 19);
+  const s = { id: 'ss1', date: TODAY, status: 'done', startedAt: end - H, finishedAt: end, deleted: false };
+  const gym = (patch, now, o = {}) => afterGym([{ ...s, ...patch }], { now, ...o });
+  assert.equal(gym({}, end), true);
+  assert.equal(gym({}, end - 1), false);
+  assert.equal(gym({}, end + 3 * H), true);
+  assert.equal(gym({}, end + 3 * H + 1), false);
+  assert.equal(gym({}, end + H + 1, { hours: 1 }), false);
+  assert.equal(gym({ status: 'active', finishedAt: null }, end), false);
+  assert.equal(gym({ deleted: true }, end), false);
+  // «Импортировать» gives an old workout the moment of the import.
+  assert.equal(gym({ date: '2026-12-10', startedAt: end, finishedAt: end }, end + MIN), false);
+  // Over midnight: dated by its start or by its end; the accounting day goes on till the morning.
+  const night = { startedAt: at(16, 23, 30), finishedAt: at(17, 0, 30) };
+  assert.equal(gym({ ...night, date: '2026-12-16' }, at(17, 1)), true);
+  assert.equal(gym({ ...night, date: '2026-12-17' }, at(17, 1)), true);
+  assert.equal(gym({ ...night, date: '2026-12-15' }, at(17, 1)), false);
+  // The day start between the end and now.
+  const dawn = { date: '2026-12-16', startedAt: at(16, 5), finishedAt: at(16, 6) };
+  assert.equal(gym(dawn, at(16, 7) - 1), true);
+  assert.equal(gym(dawn, at(16, 7)), false);
+  assert.equal(gym(dawn, at(16, 7), { dayStart: 5 }), true);
+  assert.equal(afterGym(new Map([['ss1', s]]), { now: end }), true);
+  assert.equal(afterGym([], { now: end }), false);
+});
+
+test('«после зала»: tagged elements go first in «Частое», in their usual order; no boost without a workout', () => {
+  const end = at(16, 19);
+  const s = { id: 'ss1', date: TODAY, status: 'done', startedAt: end - H, finishedAt: end };
+  const a = item({ id: 'kt_a', name: 'Коктейль', kcal: 100, tags: 'напиток; После  зала' });
+  const b = item({ id: 'kt_b', name: 'Бургер', kcal: 500, tags: 'после зала' });
+  const water = item({ id: 'kt_w', name: 'Морс', kcal: 40, tags: 'не после зала' });
+  assert.equal(gymBoost([s], { now: end + 4 * H }), null);
+  const boost = gymBoost([s], { now: end });
+  assert.deepEqual([a, b, water].map(boost), [100, 100, 1]);
+  // The drink: 60 times at this hour (score 180); the burger once at another hour (score 1 × 100).
+  const log = [
+    ...Array.from({ length: 60 }, (_, i) => eat(water, end - (1 + (i % 20)) * DAY)),
+    eat(b, at(15, 10)), eat(a, end - DAY), eat(a, end - 2 * DAY),
+  ];
+  const ids = (o) => frequent(log, [a, b, water], { now: end, ...o }).map((r) => r.item.id);
+  assert.deepEqual(ids({ boost }), ['kt_a', 'kt_b', 'kt_w']);
+  assert.deepEqual(ids({ boost: null }), ['kt_w', 'kt_a', 'kt_b']);
+});
+
+const GOAL = targets({ kcalMin: 2400, kcalMax: 2700, proteinMin: 160 });
+const DRAFT = { id: 'n:2026-12-16', date: TODAY, status: 'draft', source: 'diary', kcal: 2100, protein: 125, fat: 60, carbs: 200 };
+const EVENING = at(16, 20);
+const ate = (it, o) => eat(it, NOON - DAY, o);
+const top = (o = {}) => topUp({ day: DRAFT, targets: GOAL, log: [ate(LULA), eat(PURE, NOON - 2 * DAY)], items: MENU, now: EVENING, ...o });
+
+test('«Чем добрать»: 35 g of protein to 160 — the kebab closes it, the puree does not', () => {
+  const r = top();
+  assert.deepEqual(r.gap, { protein: 35 });
+  assert.deepEqual(r.options, [{
+    row: { item: LULA, presetId: null }, set: null, title: 'Люля-кебаб', place: PLACE, values: { kcal: 300, protein: 31, fat: 18, carbs: 2, count: 1, low: false }, count: 1,
+  }]);
+});
+
+test('«Чем добрать»: from 18:00 to the day start, only an open day with a goal', () => {
+  assert.equal(top({ now: at(16, 17, 59) }), null);
+  assert.ok(top({ now: at(16, 18) }));
+  assert.ok(top({ now: at(17, 0) }));
+  assert.ok(top({ now: at(17, 6, 59) }));
+  assert.equal(top({ now: at(17, 7) }), null);
+  assert.equal(top({ now: at(17, 5), dayStart: 5 }), null);
+  assert.equal(top({ day: null }), null);
+  assert.equal(top({ day: { ...DRAFT, status: 'final' } }), null);
+  assert.equal(top({ targets: null }), null);
+  assert.equal(top({ targets: targets({ fatMin: 60, fatMax: 80 }) }), null);
+});
+
+test('«Чем добрать»: a gap is more than 20% of the lower bound; both fields are counted, protein decides', () => {
+  const gap = (day, goal = {}) => top({ day: { ...DRAFT, ...day }, targets: targets({ kcalMin: 2400, kcalMax: 3400, proteinMin: 160, ...goal }) })?.gap ?? null;
+  assert.equal(gap({ protein: 128 }), null, 'exactly 20%');
+  assert.deepEqual(gap({ protein: 127.9 }), { protein: 32 });
+  assert.equal(gap({ protein: 125.6 }, { proteinMin: 157 }), null, 'exactly 20% in fractions');
+  assert.equal(gap({ protein: 160, kcal: 1920 }), null);
+  assert.deepEqual(gap({ protein: 125, kcal: 1919 }), { protein: 35, kcal: 481 });
+  // An approximate day: the middle of the range.
+  assert.deepEqual(gap({ protein: null, ranges: { protein: [120, 130] } }), { protein: 35 });
+  assert.equal(gap({ protein: null }), null, 'nothing entered = the whole goal, which one dish cannot close');
+});
+
+test('«Чем добрать»: at least 80% of the missing protein, or of the missing kcal when protein is enough', () => {
+  const prot = (protein) => item({ id: 'kt_p', name: 'Творог', kcal: 200, protein });
+  const has = (it, o = {}) => top({ items: [it], log: [ate(it)], ...o }) !== null;
+  assert.equal(has(prot(28)), true);
+  assert.equal(has(prot(27.9)), false);
+  const kcal = (v) => item({ id: 'kt_k', name: 'Паста', kcal: v, protein: 0 });
+  const day = { ...DRAFT, protein: 160, kcal: 1900 };
+  assert.equal(has(kcal(400), { day }), true);
+  assert.equal(has(kcal(399), { day }), false);
+  // Both are missing: kcal alone is not enough.
+  assert.equal(has(kcal(400), { day: { ...day, protein: 100 } }), false);
+});
+
+test('«Чем добрать»: never over the upper kcal bound; without a kcal goal no bound', () => {
+  assert.ok(top({ day: { ...DRAFT, kcal: 2400 } }), '2400 + 300 = 2700');
+  assert.equal(top({ day: { ...DRAFT, kcal: 2401 } }), null);
+  assert.ok(top({ day: { ...DRAFT, kcal: 5000 }, targets: targets({ proteinMin: 160 }) }));
+});
+
+test('«Чем добрать»: only what was eaten in 90 days and can be taken in one tap; presets apart', () => {
+  assert.equal(top({ log: [] }), null, 'never eaten');
+  assert.ok(top({ log: [eat(LULA, EVENING - 90 * DAY)] }));
+  assert.equal(top({ log: [eat(LULA, EVENING - 90 * DAY - 1)] }), null);
+  assert.equal(top({ log: [ate(LULA, { deleted: true })] }), null);
+  assert.equal(top({ items: [{ ...LULA, archived: true }] }), null);
+  const choose = item({ id: 'kt_ch', name: 'Боул', kcal: 400, protein: 35, options: {
+    groups: [{ id: 'base', name: 'Основа', type: 'one', min: 1, options: [{ id: 'rice', name: 'Рис' }, { id: 'veg', name: 'Овощи' }] }],
+    presets: [{ id: 'r', name: 'С рисом', choice: { base: 'rice' } }],
+  } });
+  assert.equal(top({ items: [choose], log: [ate(choose, { opts: { choice: { base: 'veg' } } })] }), null, 'needs a choice');
+  const r = top({ items: [choose], log: [ate(choose, { presetId: 'r' })] });
+  assert.deepEqual(r.options.map((o) => [o.title, o.row.presetId]), [['Боул · С рисом', 'r']]);
+  // A drink per 100 ml: its default amount.
+  const shake = item({ id: 'kt_sh', name: 'Коктейль', unit: 'ml', per: '100', kcal: 60, protein: 10, defaultQty: 330 });
+  assert.equal(top({ items: [shake], log: [ate(shake, { qty: 100 })] }).options[0].values.protein, 33);
+});
+
+test('«Чем добрать»: saved sets and sets of the diary; ranked by count, then the latest, then the name; at most 3', () => {
+  const day = { ...DRAFT, kcal: 1500, protein: 120 };
+  const targetsWide = targets({ kcalMin: 1600, kcalMax: 3000, proteinMin: 160 });
+  const eggs = item({ id: 'kt_eggs', name: 'Яйца', place: 'Кафе Тест', kcal: 200, protein: 18 });
+  const curd = item({ id: 'kt_curd', name: 'Творог', place: 'Кафе Тест', kcal: 150, protein: 20 });
+  const items = [...MENU, eggs, curd];
+  const log = [eat(eggs, NOON - 3 * DAY), eat(curd, NOON - 3 * DAY + MIN), eat(eggs, NOON - 2 * DAY), eat(curd, NOON - 2 * DAY)];
+  const ask = (o) => topUp({ day, targets: targetsWide, items, log, now: EVENING, ...o });
+  const h = ask();
+  assert.deepEqual(h.gap, { protein: 40 });
+  assert.deepEqual(h.options.map((o) => [o.row, o.set.item, o.title, o.place, o.count, o.values.protein]), [[null, null, 'Яйца + Творог', 'Кафе Тест', 2, 38]]);
+  assert.deepEqual(h.options[0].set.parts, [{ itemId: 'kt_eggs', qty: 1, opts: null }, { itemId: 'kt_curd', qty: 1, opts: null }]);
+  // Saved: under its name, once; a saved set never eaten, or with a dish gone, is not offered.
+  const saved = savedSet('s_br', { name: 'Завтрак', place: 'Дом', parts: h.options[0].set.parts }, items);
+  const never = savedSet('s_nv', { name: 'Новое', place: 'Дом', parts: [{ itemId: 'kt_eggs', qty: 3 }, { itemId: 'ld_pure', qty: 1 }] }, items);
+  const s = ask({ items: [...items, saved, never] });
+  assert.deepEqual(s.options.map((o) => [o.set.item.id, o.title, o.place, o.count, o.set.parts.length]), [['s_br', 'Завтрак', 'Дом', 2, 2]]);
+  assert.equal(ask({ items: [...items.filter((i) => i.id !== 'kt_curd'), saved] }), null);
+
+  const p = (id, name) => item({ id, name, kcal: 100, protein: 40 });
+  const [a, b, c, d] = [p('kt_1', 'Б'), p('kt_2', 'А'), p('kt_3', 'В'), p('kt_4', 'Г')];
+  const l2 = [eat(d, NOON - 5 * DAY), eat(d, NOON - 6 * DAY), eat(c, NOON - DAY), eat(a, NOON - 2 * DAY), eat(b, NOON - 2 * DAY)];
+  assert.deepEqual(ask({ items: [a, b, c, d], log: l2 }).options.map((o) => o.title), ['Г', 'В', 'А']);
+  assert.equal(ask({ items: [a, b, c, d], log: l2, limit: 10 }).options.length, 4);
 });

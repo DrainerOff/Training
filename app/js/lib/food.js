@@ -11,10 +11,12 @@
 //  * the day: the sum of the diary → a nutrition record (source 'diary') with the same rules as the
 //    other sources (lib/nutrition.js), auto-final of past drafts;
 //  * search and ranking: «Частое» (by count and time of day), «Ещё из места» (the place eaten at);
+//  * sets: things eaten together (from the diary) and saved ones (kind 'set'), «после зала»,
+//    «Чем добрать»;
 //  * App_FoodInbox: a dish written by ChatGPT → the catalog (apps-script/Code.gs repeats these rules).
 
-import { uid, fmtNum, fmtTime, plural, slugify } from './util.js';
-import { FIELDS, nutritionId, fnv1a, accountingDate } from './nutrition.js';
+import { uid, fmtNum, fmtTime, plural, slugify, isoDate } from './util.js';
+import { FIELDS, nutritionId, fnv1a, accountingDate, amountOf } from './nutrition.js';
 
 export const KINDS = ['dish', 'drink', 'snack', 'sauce', 'side', 'home', 'set'];
 export const KIND_LABEL = { dish: 'блюдо', drink: 'напиток', snack: 'перекус', sauce: 'соус', side: 'гарнир', home: 'домашнее', set: 'набор' };
@@ -714,12 +716,18 @@ const hourOf = (ms) => {
   return d.getHours() + d.getMinutes() / 60;
 };
 
-// «Частое»: the rows eaten in the last `days` days; an entry eaten near this time of day counts up
-// to three times (1 + 2 × closeness within 3 hours).
-export function frequent(log, items, { now, limit = 8, days = 30, boost = null } = {}) {
+// How much something eaten at `at` counts now: near this time of day up to three times
+// (1 + 2 × closeness within 3 hours).
+function timeScore(at, now) {
+  const diff = Math.abs(hourOf(at) - hourOf(now));
+  const d = Math.min(diff, 24 - diff);
+  return 1 + 2 * Math.max(0, 1 - d / 3);
+}
+
+// The catalog rows (an element or its preset) eaten in the last `days` days, in no order.
+function eatenRows(log, items, { now, days }) {
   const byId = new Map(liveItems(items).map((i) => [i.id, i]));
   const rows = new Map();
-  const nowH = hourOf(now);
   for (const e of listOf(log)) {
     if (!e || e.deleted || e.at > now || e.at < now - days * DAY) continue;
     const item = byId.get(e.itemId);
@@ -728,17 +736,22 @@ export function frequent(log, items, { now, limit = 8, days = 30, boost = null }
     const key = rowKey(item.id, presetId);
     let r = rows.get(key);
     if (!r) rows.set(key, (r = { item, presetId, count: 0, score: 0, last: 0 }));
-    const diff = Math.abs(hourOf(e.at) - nowH);
-    const d = Math.min(diff, 24 - diff);
     r.count++;
-    r.score += 1 + 2 * Math.max(0, 1 - d / 3);
+    r.score += timeScore(e.at, now);
     r.last = Math.max(r.last, e.at);
   }
-  const out = [...rows.values()].map((r) => {
-    const b = boost ? Number(boost(r.item)) : 1;
-    return { ...r, score: r.score * (Number.isFinite(b) ? b : 1) };
+  return [...rows.values()];
+}
+
+// «Частое»: the rows eaten in the last `days` days by timeScore. A boosted element goes before the
+// others however often they were eaten.
+export function frequent(log, items, { now, limit = 8, days = 30, boost = null } = {}) {
+  const out = eatenRows(log, items, { now, days }).map((r) => {
+    const raw = boost ? Number(boost(r.item)) : 1;
+    const b = Number.isFinite(raw) ? raw : 1;
+    return { ...r, b, score: r.score * b };
   });
-  out.sort((a, b) => b.score - a.score || b.count - a.count || b.last - a.last);
+  out.sort((a, b) => b.b - a.b || b.score - a.score || b.count - a.count || b.last - a.last);
   return out.slice(0, limit).map(({ item, presetId, count, score }) => ({ item, presetId, count, score }));
 }
 
@@ -781,6 +794,238 @@ export function manualId(name, taken = new Set()) {
   let n = 2;
   while (taken.has(`${base}_${n}`)) n++;
   return `${base}_${n}`;
+}
+
+// ---------------------------------------------------------------- sets: things eaten together
+
+// A saved set is a catalog element of kind 'set' with options { items: [part] }; a part is
+// { itemId, qty, opts } with opts { choice?, preset? } or null: whole portions, without «съел %».
+// The diary never holds a set: one tap writes an ordinary entry per part.
+
+const MIN_SET_PARTS = 2;
+const MAX_SET_PARTS = 10;
+
+// Parts against the current catalog → { rows: [{ item, presetId, qty, opts }], missing: [itemId] }.
+// Missing: gone from the catalog, a set itself, or its choice no longer fits the options. An archived
+// element can still be eaten.
+export function resolveParts(parts, items) {
+  const byId = items instanceof Map ? items : new Map(listOf(items).map((i) => [i.id, i]));
+  const rows = [];
+  const missing = [];
+  for (const p of parts || []) {
+    const item = byId.get(p.itemId);
+    const live = item && !item.deleted && item.kind !== 'set';
+    const presetId = live ? presetKey(item, p) : null;
+    const opts = live ? entryOpts(item, { choice: p.opts?.choice }, presetId) : null;
+    if (!live || checkChoice(item, opts?.choice).length) missing.push(p.itemId);
+    else rows.push({ item, presetId, qty: Number(p.qty ?? oneTapQty(item)), opts });
+  }
+  return { rows, missing };
+}
+
+// What the rows give together: { kcal, protein, fat, carbs, count, low } (low: some part is a rough
+// estimate).
+export function partsValues(rows) {
+  return { ...daySum(rows.map((r) => entryValues(r.item, r))), low: rows.some((r) => r.item.confidence === 'low') };
+}
+
+const partsOf = (rows) => rows.map((r) => ({ itemId: r.item.id, qty: r.qty, opts: r.opts }));
+const partKey = (r) => `${r.item.id}\u0000${configKey(r.item, r.opts)}`;
+// The same dishes with the same options, whatever the amounts and the order.
+const partsKey = (rows) => JSON.stringify([...new Set(rows.map(partKey))].sort());
+
+// The same dish twice in one meal is one row with both amounts.
+function mergeRows(rows) {
+  const out = new Map();
+  for (const r of rows) {
+    const k = partKey(r);
+    const was = out.get(k);
+    out.set(k, was ? { ...was, qty: round(was.qty + r.qty, 3) } : r);
+  }
+  return [...out.values()];
+}
+
+// Meals of the diary: entries of one date and place within `windowMin` minutes of the first one.
+// Equal meals (partsKey + place) are one group; amounts and order come from the latest.
+function mealGroups(log, items, { now, days = 60, windowMin = 30, dayStart = 7 }) {
+  const from = now - days * DAY;
+  const live = new Map(liveItems(items).map((i) => [i.id, i]));
+  const byPlace = new Map();
+  for (const e of listOf(log)) {
+    // One more day is read, so that a meal on the edge is seen whole and then left out whole.
+    if (!e || e.deleted || e.at > now || e.at < from - DAY) continue;
+    const place = normText(e.place);
+    // A day filled in later was typed in a minute: its times say nothing about meals.
+    if (!place || e.date !== accountingDate(new Date(e.at), dayStart)) continue;
+    const k = `${e.date}|${place}`;
+    if (!byPlace.has(k)) byPlace.set(k, []);
+    byPlace.get(k).push(e);
+  }
+  const meals = [];
+  for (const list of byPlace.values()) {
+    let meal = null;
+    for (const e of list.sort((a, b) => a.at - b.at)) {
+      if (!meal || e.at > meal[0].at + windowMin * 60000) meals.push((meal = []));
+      meal.push(e);
+    }
+  }
+  const groups = new Map();
+  for (const meal of meals.sort((a, b) => a[0].at - b[0].at)) {
+    if (meal[0].at < from) continue;
+    const resolved = resolveParts(meal, live);
+    if (resolved.missing.length) continue;
+    const rows = mergeRows(resolved.rows);
+    if (rows.length < MIN_SET_PARTS || rows.length > MAX_SET_PARTS) continue;
+    const same = partsKey(rows);
+    const key = `${normText(meal[0].place)}|${same}`;
+    const last = meal[meal.length - 1];
+    const was = groups.get(key);
+    groups.set(key, {
+      key, same, place: str(last.place), parts: partsOf(rows), rows, last: last.at,
+      count: (was?.count || 0) + 1, score: (was?.score || 0) + timeScore(meal[0].at, now),
+    });
+  }
+  return [...groups.values()].sort((a, b) => b.score - a.score || b.count - a.count || b.last - a.last);
+}
+
+const publicGroup = ({ same, ...g }) => g;
+
+// Sets offered from the diary: [{ key, place, parts, rows, count, score, last }]; once is enough.
+export function setsFromLog(log, items, { limit = 5, ...opts } = {}) {
+  return mealGroups(log, items, opts).slice(0, limit).map(publicGroup);
+}
+
+// Saved sets with how often the same parts were eaten together, at any place. A set with a missing
+// part matches nothing: what is left of it is another meal.
+function savedGroups(items, groups) {
+  return listOf(items)
+    .filter((i) => i && !i.deleted && !i.archived && i.kind === 'set')
+    .map((item) => {
+      const { rows, missing } = resolveParts(item.options?.items, items);
+      const same = missing.length ? null : partsKey(rows);
+      const eaten = groups.filter((g) => g.same === same);
+      const sum = (f) => eaten.reduce((s, g) => s + g[f], 0);
+      return { item, rows, missing, count: sum('count'), score: sum('score'), last: Math.max(0, ...eaten.map((g) => g.last)), same };
+    })
+    .sort((a, b) => b.score - a.score || a.item.name.localeCompare(b.item.name, 'ru'));
+}
+
+const publicSaved = ({ same, last, ...s }) => s;
+
+// [{ item, rows, missing, count, score }]
+export function savedSets(items, log, { now, days = 60, dayStart = 7 } = {}) {
+  return savedGroups(items, mealGroups(log, items, { now, days, dayStart })).map(publicSaved);
+}
+
+function savedAndHistory(log, items, opts) {
+  const groups = mealGroups(log, items, opts);
+  const saved = savedGroups(items, groups);
+  const known = new Set(saved.map((s) => s.same));
+  return { saved, history: groups.filter((g) => !known.has(g.same)) };
+}
+
+// The saved sets, and those of the diary that are not saved yet.
+export function pickSets(log, items, { limit = 5, ...opts } = {}) {
+  const { saved, history } = savedAndHistory(log, items, opts);
+  return { saved: saved.map(publicSaved), history: history.slice(0, limit).map(publicGroup) };
+}
+
+// Saved sets with every query word in the name + place, as savedSets gives them (count and score 0).
+export function searchSets(items, query) {
+  const words = normText(query).split(' ').filter(Boolean);
+  if (!words.length) return [];
+  return savedGroups(items, []).map(publicSaved).filter(({ item }) => {
+    const hay = normText(`${item.name} ${item.place || ''}`);
+    return words.every((w) => hay.includes(w));
+  });
+}
+
+// «Лаврушка: Котлета по-киевски + Картофельное пюре».
+export function setTitle(place, rows) {
+  const list = rows.map(rowName).join(' + ');
+  return str(place) ? `${str(place)}: ${list}` : list;
+}
+
+// The input of normalizeItem for a saved set. Its values are the sum at this moment, for the sheet;
+// the app always counts by the current elements. Missing parts are left out: the caller checks them.
+export function makeSet({ name, place, parts }, items) {
+  const { rows } = resolveParts(parts, items);
+  const { count, low, ...values } = partsValues(rows);
+  return {
+    name, place, kind: 'set', unit: 'portion', per: 'portion', ...values,
+    options: { items: partsOf(rows) }, source: 'manual', confidence: low ? 'low' : 'medium',
+  };
+}
+
+// ---------------------------------------------------------------- after the gym, «Чем добрать»
+
+// A workout finished at most `hours` ago, on this accounting day. An imported old workout is
+// «finished» when it was imported: its date gives it away.
+export function afterGym(sessions, { now, dayStart = 7, hours = 3 } = {}) {
+  const today = accountingDate(new Date(now), dayStart);
+  return listOf(sessions).some((s) => {
+    if (!s || s.deleted || s.status !== 'done' || !s.finishedAt) return false;
+    if (s.finishedAt > now || now > s.finishedAt + hours * 3600000) return false;
+    if (accountingDate(new Date(s.finishedAt), dayStart) !== today) return false;
+    return s.date === isoDate(new Date(s.finishedAt)) || (!!s.startedAt && s.date === isoDate(new Date(s.startedAt)));
+  });
+}
+
+const GYM_TAG = normText('после зала');
+
+// The `boost` of frequent after a workout: elements tagged «после зала» go first; null otherwise.
+export function gymBoost(sessions, opts) {
+  if (!afterGym(sessions, opts)) return null;
+  return (item) => (tagsOf(item).some((t) => normText(t) === GYM_TAG) ? 100 : 1);
+}
+
+const TOP_UP_HOUR = 18;
+const GAP_SHARE = 0.2;
+const CLOSE_SHARE = 0.8;
+// 157 − 125.6 is 31.400000000000006: without this a share met exactly would miss its border.
+const EPS = 1e-6;
+
+// «Чем добрать»: in the evening of an open day, what already eaten things would close the gap to the
+// lower bound of the goal (protein first, else kcal) without going over the upper kcal bound.
+// → null | { gap: { protein?, kcal? }, options: [{ row, set, title, place, values, count }] }:
+// `row` { item, presetId } or `set` { item (null: from the diary), parts, rows }; `values` as partsValues.
+export function topUp({ day, targets, log, items, now, dayStart = 7, days = 90, limit = 3 }) {
+  const hour = new Date(now).getHours();
+  if (hour < TOP_UP_HOUR && hour >= dayStart) return null;
+  if (!day || day.deleted || day.status === 'final' || !targets) return null;
+  const eaten = (f) => amountOf(day, f)?.value ?? 0;
+  const lack = {};
+  for (const f of ['protein', 'kcal']) {
+    const lo = targets[f]?.[0];
+    if (lo > 0 && lo - eaten(f) > GAP_SHARE * lo + EPS) lack[f] = lo - eaten(f);
+  }
+  const field = ['protein', 'kcal'].find((f) => lack[f]);
+  if (!field) return null;
+  const maxKcal = targets.kcal?.[1] ?? null;
+  const fits = (v) => (v[field] ?? 0) >= CLOSE_SHARE * lack[field] - EPS && (maxKcal == null || eaten('kcal') + (v.kcal ?? 0) <= maxKcal);
+
+  const found = [];
+  for (const { item, presetId, count, last } of eatenRows(log, items, { now, days })) {
+    if (needsConfig(item) && !presetId) continue;
+    const row = { item, presetId };
+    const values = partsValues([{ item, qty: oneTapQty(item), opts: presetId ? { choice: choiceOf(item, presetId) } : null }]);
+    found.push({ row, set: null, title: rowName(row), place: str(item.place), values, count, last });
+  }
+  const { saved, history } = savedAndHistory(log, items, { now, days, dayStart });
+  for (const { item, rows, count, last } of saved) {
+    if (!count) continue;
+    found.push({ row: null, set: { item, parts: partsOf(rows), rows }, title: item.name, place: str(item.place), values: partsValues(rows), count, last });
+  }
+  for (const { place, parts, rows, count, last } of history) {
+    found.push({ row: null, set: { item: null, parts, rows }, title: setTitle('', rows), place, values: partsValues(rows), count, last });
+  }
+  const options = found
+    .filter((o) => fits(o.values))
+    .sort((a, b) => b.count - a.count || b.last - a.last || a.title.localeCompare(b.title, 'ru'))
+    .slice(0, limit)
+    .map(({ last, ...o }) => o);
+  if (!options.length) return null;
+  return { gap: Object.fromEntries(Object.entries(lack).map(([f, v]) => [f, Math.round(v)])), options };
 }
 
 // ---------------------------------------------------------------- the catalog: one item, CSV
