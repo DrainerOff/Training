@@ -652,7 +652,8 @@ test('a set in one tap: an entry per part and the day in one write; the order ke
   assert.equal(action, 'update');
   assert.equal(adapter.writes.length, 1, 'one transaction');
   assert.deepEqual(stores(adapter.writes[0]), ['foodLog', 'foodLog', 'foodLog', 'foodLog', 'nutrition', 'outbox', 'outbox', 'outbox', 'outbox', 'outbox']);
-  assert.deepEqual(entries.map((e) => e.at - entries[0].at), [0, 1, 2, 3]);
+  assert.deepEqual(entries.map((e) => e.at - entries[0].at), [0, 0, 0, 0], 'none is later than now: «Частое» and the sets see them all at once');
+  assert.deepEqual([...entries].reverse().sort((a, b) => (a.id < b.id ? -1 : 1)).map((e) => e.id), entries.map((e) => e.id), 'the ids keep the order after a reload');
   assert.equal(entries[0].at, at(16, 13, 6));
   assert.deepEqual(entries.map((e) => [e.name, e.qty, e.kcal, e.date, e.time, e.deleted]), [
     ['Котлета по-киевски', 1, 512, TODAY, '13:06', false], ['Картофельное пюре', 2, 360, TODAY, '13:06', false], ['Люля-кебаб из курицы', 1, 300, TODAY, '13:06', false],

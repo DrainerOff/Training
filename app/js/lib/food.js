@@ -993,11 +993,11 @@ export function topUp({ day, targets, log, items, now, dayStart = 7, days = 90, 
   const hour = new Date(now).getHours();
   if (hour < TOP_UP_HOUR && hour >= dayStart) return null;
   if (!day || day.deleted || day.status === 'final' || !targets) return null;
-  const eaten = (f) => amountOf(day, f)?.value ?? 0;
+  const eaten = (f) => amountOf(day, f)?.value ?? null;
   const lack = {};
   for (const f of ['protein', 'kcal']) {
     const lo = targets[f]?.[0];
-    if (lo > 0 && lo - eaten(f) > GAP_SHARE * lo + EPS) lack[f] = lo - eaten(f);
+    if (lo > 0 && eaten(f) != null && lo - eaten(f) > GAP_SHARE * lo + EPS) lack[f] = lo - eaten(f);
   }
   const field = ['protein', 'kcal'].find((f) => lack[f]);
   if (!field) return null;

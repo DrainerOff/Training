@@ -839,7 +839,11 @@ test('«Чем добрать»: a gap is more than 20% of the lower bound; both
   assert.deepEqual(gap({ protein: 125, kcal: 1919 }), { protein: 35, kcal: 481 });
   // An approximate day: the middle of the range.
   assert.deepEqual(gap({ protein: null, ranges: { protein: [120, 130] } }), { protein: 35 });
-  assert.equal(gap({ protein: null }), null, 'nothing entered = the whole goal, which one dish cannot close');
+  // Unknown protein is not 0 g: no gap is claimed, even when something could close the whole goal.
+  const whey = item({ id: 'kt_whey', name: 'Протеин', kcal: 600, protein: 150 });
+  const unknown = (kcal) => top({ day: { ...DRAFT, protein: null, kcal }, targets: targets({ kcalMin: 2400, kcalMax: 3400, proteinMin: 160 }), items: [whey], log: [ate(whey)] });
+  assert.equal(unknown(2400), null);
+  assert.deepEqual(unknown(1900).gap, { kcal: 500 });
 });
 
 test('«Чем добрать»: at least 80% of the missing protein, or of the missing kcal when protein is enough', () => {

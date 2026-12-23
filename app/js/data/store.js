@@ -979,16 +979,17 @@ export function createStore(adapter, { now = () => Date.now() } = {}) {
     return rows;
   }
 
-  // One tap on a set: an ordinary entry per part and the day, in one write. The times differ by 1 ms
-  // to keep the order of the parts.
+  // One tap on a set: an ordinary entry per part and the day, in one write. They share the time (a
+  // later one would be in the future for «Частое»); the order of the parts is in the ids.
   async function addFoodSet({ parts, date = null } = {}) {
     const at = now();
     const day = date == null ? foodToday(at) : parseNutritionDate(date, foodToday(at));
     if (!day) throw new Error('Неверная дата');
     const rows = setRows(parts);
     if (!rows.length) throw new Error('В наборе нет блюд');
+    const base = uid('fl');
     const entries = rows.map(({ item, presetId, qty, opts }, i) => ({
-      ...makeEntry(item, { qty: checkAmount(qty), opts, presetId, date: day, at: at + i }), updatedAt: at, deleted: false,
+      ...makeEntry(item, { qty: checkAmount(qty), opts, presetId, date: day, at, id: `${base}_${String(i).padStart(2, '0')}` }), updatedAt: at, deleted: false,
     }));
     const actions = await saveFood(entries);
     return { entries, action: actions[day] };
