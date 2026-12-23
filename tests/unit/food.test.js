@@ -613,7 +613,7 @@ test('a pasted dish: the portion and «На: 100…» give the unit; only units 
     const x = parseOne(`Блюдо: Тест\n${lines}`);
     return [x.unit, x.portion, x.per];
   };
-  assert.deepEqual(unit('Порция: 330 мл'), ['portion', '330', 'portion']);
+  assert.deepEqual(unit('Порция: 330 мл'), ['ml', '330', 'portion']);
   assert.deepEqual(unit('Порция: 350'), ['portion', '350', 'portion']);
   assert.deepEqual(unit('Порция: 6 шт.'), ['pcs', '6', 'portion']);
   assert.deepEqual(unit('Место: Дом'), ['portion', '', 'portion']);

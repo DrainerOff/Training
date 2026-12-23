@@ -517,7 +517,7 @@ function PasteRow({ row }) {
     <span class="row__title">${row.name || `Строка ${row.line}`}${row.place ? ` · ${row.place}` : ''}</span><span class="nutr-tag" data-action=${row.action}>${PASTE_ACTION[row.action]}</span>
     ${item ? html`<span class="row__sub">${keepUnits(`${amountText(item)} · ${valuesText(item)}`)}</span>` : null}
     ${row.action === 'update' ? html`<span class="row__sub">Изменится: ${keepUnits(diffText(before, item, itemDiff(before, item)))}</span>` : null}
-    ${row.errors.length ? html`<span class="warn-line food-cat__reject">${PASTE_ACTION.reject}: ${row.errors.join('; ')}</span>` : null}
+    ${row.errors.length ? html`<span class="warn-line food-cat__reject">${row.errors.join('; ')}</span>` : null}
   </li>`;
 }
 

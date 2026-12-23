@@ -383,7 +383,7 @@ test('«Вставить из ChatGPT»: the preview of all four outcomes, nothi
   const sheet = pasteSheet(page);
   const text = sheet.getByLabel('Текст из ChatGPT');
   await text.fill('Дата: 2026-12-16\nКкал: 3250 · Белки: 160 · Жиры: 90 · Углеводы: 420');
-  await expect(sheet.locator('.warn-line')).toHaveText('отклонён: нет строки «Блюдо: …»; итог дня вставляется в «Питание → Вставить из ChatGPT»');
+  await expect(sheet.locator('.warn-line')).toHaveText('нет строки «Блюдо: …»; итог дня вставляется в «Питание → Вставить из ChatGPT»');
   await expect(sheet.getByRole('button', { name: 'Нечего записывать' })).toBeDisabled();
 
   await text.fill(pasteText('Суп'));
@@ -397,7 +397,7 @@ test('«Вставить из ChatGPT»: the preview of all four outcomes, nothi
     'Изменится: ккал 380 → 420, Ж 14 → 18',
     'на 100 мл · ≈45 ккал · Б 0 · Ж 0 · У 11',
   ]);
-  await expect(rows.nth(3).locator('.warn-line')).toHaveText('отклонён: ккал не сходятся с БЖУ (по БЖУ ≈510 ккал)');
+  await expect(rows.nth(3).locator('.warn-line')).toHaveText('ккал не сходятся с БЖУ (по БЖУ ≈510 ккал)');
   expect(await liveIds(page)).toEqual(before);
   expect((await item(page, ragu)).kcal).toBe(380);
 

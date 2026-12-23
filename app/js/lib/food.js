@@ -1153,7 +1153,8 @@ function blockInput(name, v) {
   };
   const portion = amount(v.portion);
   const per = /порц|portion/i.test(v.per || '') ? { n: '', unit: '' } : amount(str(v.per).replace(/^на\s+/i, ''));
-  let unit = portion.unit === 'pcs' ? 'pcs' : 'portion';
+  // «350 г» is a portion with its weight, as in App_FoodInbox; ml must stay ml, or 330 мл reads as 330 г.
+  let unit = portion.unit === 'pcs' || portion.unit === 'ml' ? portion.unit : 'portion';
   if (per.n) {
     unit = per.unit || (portion.unit === 'pcs' ? '' : portion.unit);
     // Pieces say nothing about grams: «6 шт» must not become a portion of 6 g.
