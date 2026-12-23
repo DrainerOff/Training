@@ -907,6 +907,7 @@ test('«Чем добрать»: saved sets and sets of the diary; ranked by cou
   const l2 = [eat(d, NOON - 5 * DAY), eat(d, NOON - 6 * DAY), eat(c, NOON - DAY), eat(a, NOON - 2 * DAY), eat(b, NOON - 2 * DAY)];
   assert.deepEqual(ask({ items: [a, b, c, d], log: l2 }).options.map((o) => o.title), ['Г', 'В', 'А']);
   assert.equal(ask({ items: [a, b, c, d], log: l2, limit: 10 }).options.length, 4);
+});
 
 const applied = (items, r) => items.set(r.item.id, { ...r.item, updatedAt: 1, deleted: false });
 
