@@ -192,6 +192,8 @@ test('sync: lost responses and retries never duplicate rows in the sheet', async
 });
 
 test('airplane mode: cold start after full close, keep training, sync later without duplicates', async () => {
+  // Three browser starts with a profile on disk: up to 10 s each on Windows.
+  test.setTimeout(120_000);
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'trainer-e2e-'));
   const appSrv = await startStatic({ port: 0 });
   const port = appSrv.address().port;
