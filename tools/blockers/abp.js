@@ -69,6 +69,12 @@ export function patternToRegExp(pattern, matchCase = false) {
   return new RegExp(re + end, matchCase ? '' : 'i');
 }
 
+// The longest plain ASCII piece of a pattern, lower-cased: a URL without it can't match the pattern.
+// ASCII only: beyond it toLowerCase() and the «i» flag disagree (ς and σ).
+function literalOf(pattern) {
+  return pattern.split(/[*^|\u0080-\uffff]/).reduce((a, b) => (b.length > a.length ? b : a), '').toLowerCase();
+}
+
 const COSMETIC = /^(.*?)(#@?\$?\??#|#@?%#|\$\$|\$@\$)(.*)$/;
 
 // Parses list text into the rules that could apply to requests from a page on `host` to
@@ -169,13 +175,19 @@ export function parseList(text, { host, requestHosts = [], source = '' } = {}) {
       if (!scope && !types.size) continue;
       pattern = '*';
     }
-    let re;
-    try {
-      re = isRegex ? new RegExp(pattern, opts['match-case'] ? '' : 'i') : patternToRegExp(pattern, !!opts['match-case']);
-    } catch {
-      continue;
+    // A plain pattern gets its RegExp in applies(), when a URL contains its literal: the lists
+    // have 400,000+ of them, and V8 runs out of code space (512 MB, whatever the heap limit)
+    // when each one is compiled.
+    const matchCase = !!opts['match-case'];
+    let re = null;
+    if (isRegex) {
+      try {
+        re = new RegExp(pattern, matchCase ? '' : 'i');
+      } catch {
+        continue;
+      }
     }
-    const entry = { re, types, notTypes, party, to, denyallow, important: !!opts.important, text: line, where, key: `${allow ? '@@' : ''}${pattern}|${Object.keys(opts).sort().join(',')}` };
+    const entry = { re, pattern, matchCase, literal: isRegex ? '' : literalOf(pattern), types, notTypes, party, to, denyallow, important: !!opts.important, text: line, where, key: `${allow ? '@@' : ''}${pattern}|${Object.keys(opts).sort().join(',')}` };
     (allow ? out.allow : out.block).push(entry);
   }
   return out;
@@ -192,22 +204,24 @@ export function mergeLists(parsed) {
   return all;
 }
 
-function applies(rule, url, type, thirdParty) {
+function applies(rule, { url, lowerUrl, requestHost, type, thirdParty }) {
+  if (!lowerUrl.includes(rule.literal)) return false;
   if (rule.notTypes.has(type)) return false;
   if (rule.types.size ? !(rule.types.has(type) || rule.types.has('*')) : type === 'document' || type === 'subdocument') return false;
   if (rule.party === 'third' && !thirdParty) return false;
   if (rule.party === 'first' && thirdParty) return false;
-  const requestHost = new URL(url).hostname;
   if (rule.to && !domainListApplies(rule.to, requestHost)) return false;
   if (rule.denyallow && rule.denyallow.some((d) => hostMatches(requestHost, d))) return false;
+  rule.re ??= patternToRegExp(rule.pattern, rule.matchCase);
   return rule.re.test(url);
 }
 
 // Returns the rules that block `url` for a request of `type`, after exceptions.
 export function blockingRules(rules, url, type, { thirdParty = false } = {}) {
-  const hits = rules.block.filter((r) => applies(r, url, type, thirdParty));
+  const request = { url, lowerUrl: url.toLowerCase(), requestHost: new URL(url).hostname, type, thirdParty };
+  const hits = rules.block.filter((r) => applies(r, request));
   if (!hits.length) return [];
-  const exceptions = rules.allow.filter((r) => applies(r, url, type, thirdParty));
+  const exceptions = rules.allow.filter((r) => applies(r, request));
   if (!exceptions.length) return hits;
   const importantExceptions = exceptions.some((e) => e.important);
   return importantExceptions ? [] : hits.filter((h) => h.important);

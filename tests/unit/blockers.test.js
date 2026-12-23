@@ -61,6 +61,28 @@ test('matcher: path rules, anchors and separators', () => {
   assert.ok(one('/\\/lib\\/[a-z]+\\.js$/', own('js/lib/util.js')));
 });
 
+test('matcher: letter case and wildcards', () => {
+  assert.ok(one('/LIB/Food.js', own('js/lib/food.js')));
+  assert.ok(one('/lib/food.js', own('js/LIB/Food.js')));
+  assert.ok(!one('/LIB/food.js$match-case', own('js/lib/food.js')));
+  assert.ok(one('/LIB/food.js$match-case', own('js/LIB/food.js')));
+  assert.ok(one('/js/*/food.js^', own('js/lib/food.js?v=1')));
+  assert.ok(!one('/js/*/food.js^', own('js/food.js')));
+  assert.ok(one('*$script,domain=github.io', own('js/main.js')));
+  // The «i» flag equates ς and σ, toLowerCase() does not.
+  assert.ok(one('/ς.js', own('js/σ.js')));
+});
+
+// AdGuard Tracking Protection has 400,000+ rules like these. A RegExp compiled for each one
+// used up V8's code space, and the live check died with "heap out of memory".
+test('matcher: a list with 400,000 plain rules fits in memory', () => {
+  const list = Array.from({ length: 400_000 }, (_, i) => `email.m${i}.example.com$image`);
+  const big = mergeLists([parseList([...list, '/icons/icon-192.png$image'].join('\n'), { host: HOST })]);
+  // V8 compiles a RegExp to machine code on its second run, so one URL is not enough.
+  const hits = ['icon-192', 'icon-512', 'apple-touch-icon'].map((n) => blockingRules(big, own(`icons/${n}.png`), 'image').length);
+  assert.deepEqual(hits, [1, 0, 0]);
+});
+
 test('matcher: options — party, domain, type, exceptions, native-app rules', () => {
   assert.ok(!one('/main.js$third-party', own('js/main.js')));
   assert.ok(one('/main.js$~third-party', own('js/main.js')));
