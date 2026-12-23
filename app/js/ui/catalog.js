@@ -1,7 +1,8 @@
 // «Питание → Каталог еды»: the dishes, drinks and home food the diary picks from (foodItems,
 // lib/food.js). Places → items, search, an item's card (values, source, confidence, note, options),
 // the add/edit form, archive, a CSV import that shows its plan first (new / the same / different,
-// nothing written before «Записать», undo right after) and a CSV copy of the whole catalog.
+// nothing written before «Записать», undo right after), a dish pasted from ChatGPT (the rules of
+// App_FoodInbox, shown before writing) and a CSV copy of the whole catalog.
 // Archiving hides an item from choosing; entries already in the diary keep their snapshot.
 
 import { html, useState, useEffect, useMemo, app, Icon, Sheet, Seg, Toggle, openSheet, copyText } from './core.js';
@@ -9,7 +10,7 @@ import { fmtNum, plural, keepUnits } from '../lib/util.js';
 import {
   KINDS, KIND_LABEL, UNITS, UNIT_LABEL, SOURCES, SOURCE_LABEL, CONFIDENCE, CONFIDENCE_LABEL, NO_PLACE, CSV_COLUMNS,
   normalizeItem, validateOptions, parseCatalogCsv, planCatalogImport, catalogToCsv, places, liveItems, searchItems,
-  fmtQty, oneTapQty,
+  fmtQty, oneTapQty, itemDiff, planFoodPaste, INBOX_ACTION,
 } from '../lib/food.js';
 
 const fail = (err) => app.ui.toast(err?.message || String(err));
@@ -96,9 +97,10 @@ export function Catalog() {
       <div class="empty food-cat__empty">
         <h2>Каталог пуст</h2>
         <p>Каталог — ваши блюда, напитки и домашняя еда с уже посчитанными ккал и БЖУ: из него блюдо записывается в дневник одним касанием.</p>
-        <p>Заполнить: загрузите CSV, собранный на компьютере, добавьте блюдо вручную или попросите ChatGPT записать домашнее блюдо в лист App_FoodInbox — после синхронизации оно появится здесь.</p>
+        <p>Заполнить: загрузите CSV, собранный на компьютере, добавьте блюдо вручную или вставьте домашнее блюдо, которое посчитал ChatGPT. Если ChatGPT запишет его в лист App_FoodInbox, оно появится здесь после синхронизации.</p>
         <div class="btn-stack food-cat__empty-actions">
           <button type="button" class="btn btn--primary" onClick=${() => openCatalogImport()}>Импорт CSV</button>
+          <button type="button" class="btn" onClick=${() => openFoodPaste()}>Вставить из ChatGPT</button>
           <button type="button" class="btn" onClick=${() => openItemForm()}><${Icon} name="plus" />Добавить вручную</button>
         </div>
       </div>
@@ -110,6 +112,7 @@ export function Catalog() {
     <p class="muted food-cat__summary">${live.length} ${plural(live.length, 'блюдо', 'блюда', 'блюд')} в ${list.length} ${plural(list.length, 'месте', 'местах', 'местах')}${archived.length ? ` · в архиве ${archived.length}` : ''}</p>
     <div class="btn-row food-cat__actions">
       <button type="button" class="btn btn--small" onClick=${() => openCatalogImport()}>Импорт CSV</button>
+      <button type="button" class="btn btn--small" onClick=${() => openFoodPaste()}>Вставить из ChatGPT</button>
       <button type="button" class="btn btn--small" onClick=${() => copyText(catalogToCsv([...st.foodItems.values()]).replace(/^\uFEFF/, ''))}>Скопировать CSV</button>
     </div>
     <div class="food-cat__search">
@@ -483,5 +486,74 @@ function ImportSheet({ onClose }) {
       ? html`<div class="warn-line" role="alert">${(allErrors ? errors : errors.slice(0, ERROR_LIMIT)).map((e) => html`<div>Строка ${e.line}: ${e.errors.join('; ')}</div>`)}
           ${errors.length > ERROR_LIMIT && !allErrors ? html`<button type="button" class="link food-cat__all-errors" onClick=${() => setAllErrors(true)}>…и ещё ${errors.length - ERROR_LIMIT}</button>` : null}</div>`
       : null}
+  <//>`;
+}
+
+// ---------------------------------------------------------------- a dish from ChatGPT
+
+// The same text is in docs/NUTRITION_CHATGPT.md (a test compares them).
+export const CHATGPT_FOOD_INSTRUCTION = `Когда я прошу «добавь блюдо в каталог», посчитай КБЖУ блюда по составу на одну порцию и:
+1) если можешь добавлять строки в мою Google Таблицу «Тренировки - прогресс и плато» — добавь ОДНУ новую строку в конец листа App_FoodInbox (другие листы и строки не трогай, ничего не удаляй и не исправляй): name = название, place = Дом (или где это едят), unit = portion, portion = вес порции в граммах, per = portion, kcal, protein_g, fat_g, carbs_g — числа на порцию, comment = состав с граммовками и что ты предположил (до 300 знаков), written_at = текущие дата и время;
+2) в любом случае выведи блок для вставки в приложение:
+Блюдо: …
+Место: Дом
+Порция: … г
+Ккал: … · Белки: … · Жиры: … · Углеводы: …
+Комментарий: …
+В «Место» — где это едят, в «Комментарий» — состав с граммовками и что ты предположил, одной строкой до 300 знаков. КБЖУ — все четыре, одним числом каждое, без «~» и диапазонов. Штучное — «Порция: 6 шт». Если значения не на порцию, а на 100 г или 100 мл, добавь строку «На: 100 г» или «На: 100 мл». Несколько блюд — такие блоки подряд, каждый начинается с «Блюдо:»;
+3) проверь сам: 4×белки + 9×жиры + 4×углеводы должны отличаться от ккал не больше чем на 15%;
+4) если пересчитываешь то же блюдо — то же название и место, новые числа.
+Не придумывай состав: если не знаешь граммовки — спроси.`;
+
+const PASTE_ACTION = { ...INBOX_ACTION, reject: 'отклонён' };
+
+export function openFoodPaste() {
+  openSheet((close) => html`<${PasteSheet} onClose=${close} />`);
+}
+
+function PasteRow({ row }) {
+  const { item, before } = row;
+  return html`<li class="row">
+    <span class="row__title">${row.name || `Строка ${row.line}`}${row.place ? ` · ${row.place}` : ''}</span><span class="nutr-tag" data-action=${row.action}>${PASTE_ACTION[row.action]}</span>
+    ${item ? html`<span class="row__sub">${keepUnits(`${amountText(item)} · ${valuesText(item)}`)}</span>` : null}
+    ${row.action === 'update' ? html`<span class="row__sub">Изменится: ${keepUnits(diffText(before, item, itemDiff(before, item)))}</span>` : null}
+    ${row.errors.length ? html`<span class="warn-line food-cat__reject">${row.errors.join('; ')}</span>` : null}
+  </li>`;
+}
+
+function PasteSheet({ onClose }) {
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const plan = planFoodPaste(text, app.store.state.foodItems);
+  const count = plan.items.length;
+  const run = async () => {
+    setBusy(true);
+    try {
+      const r = await app.store.importFoodPaste(text);
+      app.ui.toast(`Записано блюд: ${r.written}`, {
+        action: r.written ? { label: 'Отменить', fn: () => app.store.undoFoodImport(r.batch).then(() => app.ui.toast('Вставка отменена'), fail) } : null,
+        ms: 8000,
+      });
+      onClose();
+    } catch (err) {
+      fail(err);
+      setBusy(false);
+    }
+  };
+  const footer = html`<button type="button" class="btn btn--primary" disabled=${!count || busy} onClick=${run}>${count ? `Записать ${count} ${plural(count, 'блюдо', 'блюда', 'блюд')}` : 'Нечего записывать'}</button>`;
+  return html`<${Sheet} title="Блюдо из ChatGPT" onClose=${onClose} footer=${footer} dirty=${!!text}>
+    <p class="muted nutr-small">Вставьте блок с блюдом, можно несколько подряд. То же название и место — блюдо обновится, второго не появится. До «Записать» ничего не меняется.</p>
+    <textarea class="input food-cat__paste" aria-label="Текст из ChatGPT" autocomplete="off"
+      placeholder=${'Блюдо: Гречка с курицей\nМесто: Дом\nПорция: 350 г\nКкал: 520 · Белки: 38 · Жиры: 14 · Углеводы: 58\nКомментарий: 200 г гречки, 150 г грудки'}
+      value=${text} onInput=${(e) => setText(e.currentTarget.value)}></textarea>
+    ${plan.rows.length
+      ? html`<ul class="rows nutr-preview food-cat__pasted" aria-label="Что будет записано" aria-live="polite">${plan.rows.map((row) => html`<${PasteRow} key=${row.line} row=${row} />`)}</ul>`
+      : null}
+    <div class="sheet__section">
+      <label class="sheet__label" for="food-instr">Инструкция для ChatGPT</label>
+      <p class="muted nutr-small">Отправьте её один раз в чат, где считаете еду. На «добавь блюдо в каталог» ChatGPT ответит блоком для вставки.</p>
+      <textarea id="food-instr" class="input nutr-instr food-cat__instr" readonly value=${CHATGPT_FOOD_INSTRUCTION}></textarea>
+      <button type="button" class="btn btn--block" onClick=${() => copyText(CHATGPT_FOOD_INSTRUCTION)}>Скопировать инструкцию</button>
+    </div>
   <//>`;
 }

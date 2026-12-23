@@ -9,7 +9,7 @@ import {
   normText, parseNum, tagsOf, validateOptions, normalizeItem, parseCsv, parseCatalogCsv, catalogToCsv, itemDiff, planCatalogImport, withKeptPresets,
   defaultChoice, presetOf, choiceOf, checkChoice, needsConfig, entryValues, oneTapQty, quickAmounts, fmtQty, optsSummary,
   makeEntry, editEntry, optionsChanged, recalcEntry, scaleEntry, daySum, diarySig, diaryRecord, takeDiary, daysToClose, liveItems, rowsOf, places, searchItems,
-  frequent, morePlace, lastQty, manualId, normalizeFoodInbox, applyFoodInbox, inboxId,
+  frequent, morePlace, lastQty, manualId, normalizeFoodInbox, applyFoodInbox, inboxId, parseFoodBlock, planFoodPaste,
   resolveParts, partsValues, setsFromLog, savedSets, pickSets, searchSets, setTitle, makeSet, afterGym, gymBoost, topUp,
 } from '../../app/js/lib/food.js';
 import { accountingDate, fnv1a, targets } from '../../app/js/lib/nutrition.js';
@@ -907,4 +907,133 @@ test('«Чем добрать»: saved sets and sets of the diary; ranked by cou
   const l2 = [eat(d, NOON - 5 * DAY), eat(d, NOON - 6 * DAY), eat(c, NOON - DAY), eat(a, NOON - 2 * DAY), eat(b, NOON - 2 * DAY)];
   assert.deepEqual(ask({ items: [a, b, c, d], log: l2 }).options.map((o) => o.title), ['Г', 'В', 'А']);
   assert.equal(ask({ items: [a, b, c, d], log: l2, limit: 10 }).options.length, 4);
+
+const applied = (items, r) => items.set(r.item.id, { ...r.item, updatedAt: 1, deleted: false });
+
+test('ChatGPT inbox: a live element that holds the id keeps it — the new dish gets _2, _3; a deleted one gives its id back; a set is never matched', () => {
+  const entry = normalizeFoodInbox(inbox()).entry;
+  const id = inboxId(entry.name, entry.place);
+  const items = new Map();
+  applied(items, applyFoodInbox(items, entry));
+  // Renamed, it keeps its id: the old name from ChatGPT is another dish.
+  items.set(id, { ...items.get(id), name: 'Сырники большие' });
+  const second = applyFoodInbox(items, entry);
+  assert.deepEqual([second.action, second.item.id], ['create', `${id}_2`]);
+  applied(items, second);
+  items.set(`${id}_2`, { ...items.get(`${id}_2`), name: 'Сырники маленькие', archived: true });
+  const third = applyFoodInbox(items, entry);
+  assert.deepEqual([third.action, third.item.id], ['create', `${id}_3`], 'an archived element is live too');
+  // The first deleted: its id is free again.
+  items.set(id, { ...items.get(id), deleted: true });
+  const again = applyFoodInbox(items, entry);
+  assert.deepEqual([again.action, again.item.id], ['create', id]);
+  assert.equal(items.get(`${id}_2`).name, 'Сырники маленькие');
+
+  const lunch = { id: 'u_obed', name: 'Обед', place: 'Дом', kind: 'set', unit: 'portion', portion: null, per: 'portion', kcal: 900, options: { items: [{ itemId: 'kt_sub', qty: 1, opts: null }] }, updatedAt: 1, deleted: false };
+  const r = applyFoodInbox([lunch], normalizeFoodInbox(inbox({ name: 'Обед' })).entry);
+  assert.deepEqual([r.action, r.item.kind, r.item.id], ['create', 'home', inboxId('Обед', 'Дом')]);
+});
+
+const BLOCK = `Блюдо: Гречка с курицей
+Место: Дом
+Порция: 350 г
+Ккал: 520 · Белки: 38 · Жиры: 14 · Углеводы: 58
+Комментарий: 200 г гречки, 150 г грудки, 10 г масла`;
+const parseOne = (text) => {
+  const list = parseFoodBlock(text);
+  assert.equal(list.length, 1, text);
+  return list[0].input;
+};
+
+test('a pasted dish: the documented block, the order of lines, case and synonyms, separators, markdown around it', () => {
+  const input = { name: 'Гречка с курицей', place: 'Дом', unit: 'portion', portion: '350', per: 'portion', kcal: '520', protein_g: '38', fat_g: '14', carbs_g: '58', comment: '200 г гречки, 150 г грудки, 10 г масла' };
+  assert.deepEqual(parseFoodBlock(BLOCK), [{ line: 1, name: 'Гречка с курицей', input }]);
+  assert.deepEqual(parseOne(BLOCK.split('\n').reverse().join('\r\n')), input, 'any order, CRLF');
+  for (const line of ['б: 38; Ж: 14 | у: 58, калории: 520', 'КАЛОРИИ = 520 ккал, Белки, г: 38 г, Жиры (г): 14 г., УГЛЕВОДЫ:58 гр', 'Ккал: 520 · Клетчатка: 5 · Белки: 38 · Жиры: 14 · Вода: 100 г · Углеводы: 58']) {
+    assert.deepEqual(parseOne(BLOCK.replace(/Ккал.*/, line)), input, line);
+  }
+  const md = '```\n\n### **Название:** Гречка с курицей\n\n- **место**: Дом\n* Порция: **350 г**\n1. **Ккал:** 520 · **Белки:** 38 · **Жиры:** 14 · **Углеводы:** 58\n\n**Комментарий: 200 г гречки, 150 г грудки, 10 г масла**\n```\nПо БЖУ 510 ккал, сходится.';
+  assert.deepEqual(parseOne(md), input);
+  assert.deepEqual(parseOne('Блюдо: Суп; соус · соль, перец: много · Место: Кафе «Тест»').name, 'Суп; соус · соль, перец: много', 'only a known key ends a name');
+  assert.equal(parseOne(`${BLOCK}, соус: 5 г · Белки: 99; Место: Кафе`).comment, '200 г гречки, 150 г грудки, 10 г масла, соус: 5 г · Белки: 99; Место: Кафе', 'a comment is taken whole');
+  assert.equal(parseOne(`${BLOCK}\nБлюд: 2\nКкал: 999`).kcal, '520', 'the first value counts');
+  assert.deepEqual(parseFoodBlock(''), []);
+  assert.deepEqual(parseFoodBlock('Ккал: 520 · Белки: 38'), []);
+});
+
+test('a pasted dish: the portion and «На: 100…» give the unit; only units are cut off the numbers', () => {
+  const unit = (lines) => {
+    const x = parseOne(`Блюдо: Тест\n${lines}`);
+    return [x.unit, x.portion, x.per];
+  };
+  assert.deepEqual(unit('Порция: 330 мл'), ['ml', '330', 'portion']);
+  assert.deepEqual(unit('Порция: 350'), ['portion', '350', 'portion']);
+  assert.deepEqual(unit('Порция: 6 шт.'), ['pcs', '6', 'portion']);
+  assert.deepEqual(unit('Место: Дом'), ['portion', '', 'portion']);
+  assert.deepEqual(unit('На: порцию\nПорция: 350 грамм'), ['portion', '350', 'portion']);
+  assert.deepEqual(unit('На: 100 г\nПорция: 250 г'), ['g', '250', '100']);
+  assert.deepEqual(unit('Порция: 500 мл\nНа: 100мл'), ['ml', '500', '100']);
+  assert.deepEqual(unit('На: на 100 г'), ['g', '', '100']);
+  assert.deepEqual(unit('На: 100\nПорция: 500 мл'), ['ml', '500', '100']);
+  const errors = (line, from = /Ккал.*/) => normalizeFoodInbox(parseOne(BLOCK.replace(from, line))).errors;
+  const macros = '· Белки: 38 · Жиры: 14 · Углеводы: 58';
+  assert.equal(normalizeFoodInbox(parseOne(BLOCK.replace(/Ккал.*/, 'Ккал: 520,5 ккал · Белки: 38,5 г · Жиры: 14 г · Углеводы: 58'))).entry.protein, 38.5);
+  assert.deepEqual(errors(`Ккал: ~520 ${macros}`), ['калории: не число']);
+  assert.deepEqual(errors(`Ккал: 500-550 ккал ${macros}`), ['калории: не число']);
+  assert.deepEqual(errors(`Ккал: 2200 кДж ${macros}`), ['калории: не число']);
+  assert.deepEqual(errors(`Ккал на 100 г: 150 ${macros}`), ['калории: нет значения'], 'values for another amount are not taken as the portion’s');
+  assert.deepEqual(errors('Порция: 0,35 кг', /Порция.*/), ['порция: не число']);
+  assert.deepEqual(errors('Порция: 6 шт\nНа: 100 г', /Порция.*/), ['порция: не число'], 'six pieces are not six grams');
+  assert.deepEqual(errors('На: 100', /Порция.*/), ['на 100: только для ml или g']);
+  assert.deepEqual(errors('На: 350 г', /Порция.*/), ['на: portion или 100']);
+});
+
+test('several pasted dishes: each starts at «Блюдо»; «Место» above the dish belongs to it', () => {
+  const list = parseFoodBlock(`${BLOCK}\n\n---\nБлюдо: Морс\nНа: 100 мл\nКкал: 45 · Б: 0 · Ж: 0 · У: 11`);
+  assert.deepEqual(list.map((b) => [b.line, b.name, b.input.place, b.input.unit, b.input.comment]), [[1, 'Гречка с курицей', 'Дом', 'portion', '200 г гречки, 150 г грудки, 10 г масла'], [8, 'Морс', '', 'ml', '']]);
+  const above = parseFoodBlock('Место: Кафе А\nБлюдо: Суп\nКкал: 100\n\nМесто: Кафе Б\nБлюдо: Рагу\nПорция: 300 г\nКкал: 200');
+  assert.deepEqual(above.map((b) => [b.name, b.input.place, b.input.portion, b.input.kcal]), [['Суп', 'Кафе А', '', '100'], ['Рагу', 'Кафе Б', '300', '200']]);
+  const two = (t) => parseFoodBlock(t).map((b) => [b.name, b.input.place, b.input.kcal]);
+  assert.deepEqual(two('Блюдо: Суп\nКкал: 100\n\nМесто: Кафе Б\nБлюдо: Рагу\nКкал: 200'), [['Суп', '', '100'], ['Рагу', 'Кафе Б', '200']], 'the first dish has no place of its own');
+  assert.deepEqual(two('Место: Кафе А\nБлюдо: Суп\nКкал: 100\nМесто: Кафе Б\nБлюдо: Рагу\nКкал: 200'), [['Суп', 'Кафе А', '100'], ['Рагу', 'Кафе Б', '200']], 'no empty line between');
+  // Empty lines inside a dish, none before the next one.
+  assert.deepEqual(two('Блюдо: Суп\n\nМесто: Кафе А\n\nКкал: 100\nБлюдо: Рагу\nКкал: 200'), [['Суп', 'Кафе А', '100'], ['Рагу', '', '200']]);
+  assert.deepEqual(two('Блюдо: Суп\nКкал: 100\nМесто: Кафе А\nБлюдо: Рагу\nКкал: 200'), [['Суп', 'Кафе А', '100'], ['Рагу', '', '200']], 'the last line of the first dish');
+  assert.deepEqual(two('Блюдо: Суп\n\nМесто: Кафе А\nКкал: 100\n\nБлюдо: Рагу\nКкал: 200'), [['Суп', 'Кафе А', '100'], ['Рагу', '', '200']]);
+  assert.deepEqual(two('Место: Кафе А\n\nБлюдо: Суп\n\nКкал: 100\n\nБлюдо: Рагу\n\nКкал: 200\n'), [['Суп', 'Кафе А', '100'], ['Рагу', '', '200']]);
+});
+
+test('the plan of a paste: created, updated with what it was, the same, refused; the same dish twice; no «Блюдо»', () => {
+  const cur = item({ id: 'u_syrniki', name: 'сырники теплые', place: 'дом', kind: 'dish', kcal: 380, protein: 20, fat: 15, carbs: 41 });
+  const same = { ...item({ id: 'h_mors', name: 'Морс', place: 'Дом', kind: 'home', unit: 'ml', per: '100', kcal: 45, protein: 0, fat: 0, carbs: 11, source: 'chatgpt', confidence: 'low' }) };
+  const items = new Map([[cur.id, cur], [same.id, same]]);
+  const text = [
+    BLOCK,
+    'Блюдо: Сырники тёплые\nКкал: 420 · Б: 24 · Ж: 18 · У: 40',
+    'Блюдо: Морс\nНа: 100 мл\nКкал: 45 · Б: 0 · Ж: 0 · У: 11',
+    'Блюдо: Суп\nМесто: Кафе\nКкал: 900 · Б: 38 · Ж: 14 · У: 58',
+    BLOCK.replace('Ккал: 520', 'Ккал: 530'),
+    BLOCK.replace('Ккал: 520', 'Ккал: 530'),
+  ].join('\n\n');
+  const plan = planFoodPaste(text, items);
+  assert.deepEqual(plan.rows.map((r) => [r.name, r.place, r.action, r.before?.kcal ?? null, r.item?.kcal ?? null]), [
+    ['Гречка с курицей', 'Дом', 'create', null, 520],
+    ['Сырники тёплые', 'Дом', 'update', 380, 420],
+    ['Морс', 'Дом', 'same', 45, 45],
+    ['Суп', 'Кафе', 'reject', null, null],
+    ['Гречка с курицей', 'Дом', 'update', 520, 530],
+    ['Гречка с курицей', 'Дом', 'same', 530, 530],
+  ]);
+  assert.deepEqual(plan.rows[3].errors, ['ккал не сходятся с БЖУ (по БЖУ ≈510 ккал)']);
+  assert.deepEqual(plan.items.map((i) => [i.id, i.kcal]), [[inboxId('Гречка с курицей', 'Дом'), 530], ['u_syrniki', 420]]);
+  assert.deepEqual([items.size, items.get('u_syrniki').kcal], [2, 380], 'the catalog itself is not touched');
+  // Changed and changed back: nothing to write.
+  const back = 'Блюдо: Морс\nНа: 100 мл\nКкал: 45 · Б: 0 · Ж: 0 · У: 11';
+  assert.deepEqual(planFoodPaste(`${back.replace('45', '46')}\n${back}`, items).items, []);
+
+  assert.deepEqual(planFoodPaste(' \n', items), { rows: [], items: [] });
+  const none = (t) => planFoodPaste(t, items).rows.map((r) => [r.action, r.errors]);
+  assert.deepEqual(none('Гречка 520 ккал'), [['reject', ['нет строки «Блюдо: …»']]]);
+  assert.deepEqual(none('**Дата:** 2026-12-16\nКкал: 3250 · Белки: 160'), [['reject', ['нет строки «Блюдо: …»', 'итог дня вставляется в «Питание → Вставить из ChatGPT»']]]);
+  assert.deepEqual(planFoodPaste('Блюдо:\nКкал: 100 · Б: 5 · Ж: 5 · У: 9', items).rows[0].errors, ['название: нет значения']);
 });

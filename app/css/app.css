@@ -3340,8 +3340,12 @@ textarea.nutr-instr {
   font-size: 14px;
   margin: -4px 0 10px;
 }
-.food-cat__actions {
+.screen > .food-cat__actions {
   margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+.food-cat__actions > * {
+  flex: 1 0 auto;
 }
 .food-cat__search .input {
   -webkit-appearance: none;
@@ -3492,4 +3496,24 @@ textarea.food-cat__csv {
 .food-cat__all-errors {
   padding: 4px 0;
   font-size: 14px;
+}
+textarea.food-cat__paste {
+  margin-top: 10px;
+}
+.food-cat__pasted .row {
+  align-items: baseline;
+}
+.food-cat__pasted .row > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.food-cat__pasted .nutr-tag[data-action='reject'] {
+  color: var(--bad);
+}
+.food-cat__reject {
+  grid-column: 1 / -1;
+  margin-top: 0;
+}
+textarea.food-cat__instr {
+  min-height: 120px;
 }

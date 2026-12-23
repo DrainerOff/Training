@@ -12,7 +12,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { createGas } from '../helpers/fake-gas.js';
 import { fnv1a } from '../../app/js/lib/nutrition.js';
-import { normText, inboxId, normalizeFoodInbox, applyFoodInbox, normalizeItem, INBOX_ACTION } from '../../app/js/lib/food.js';
+import { normText, inboxId, normalizeFoodInbox, applyFoodInbox, normalizeItem, planFoodPaste, INBOX_ACTION } from '../../app/js/lib/food.js';
 import { createStore } from '../../app/js/data/store.js';
 import { memoryAdapter } from '../../app/js/data/db.js';
 import { createSync } from '../../app/js/data/sync.js';
@@ -586,6 +586,53 @@ test('the app (lib/food.js) and the script take the same inbox rows to the same 
   const app = [...items.values()].map(pick).sort((a, b) => a.id.localeCompare(b.id));
   assert.deepEqual(server, app);
   assert.equal(server.length, 10); // 3 of the catalog (one stays deleted) and 7 created
+});
+
+test('the same dishes through App_FoodInbox and through a paste in the app: the same outcomes, elements and ids (a taken id too)', () => {
+  const { gas, sync } = setup();
+  const hash = (name) => fnv1a(`${name}|дом`).slice(0, 6);
+  const catalog = [
+    // Renamed in the app: they keep the ids that «Творог тестовый» would get.
+    item({ id: `h_tvorog_testovyy_${hash('творог тестовый')}`, name: 'Творог тестовый 5%', place: 'Дом', kind: 'home', options: null }),
+    item({ id: `h_tvorog_testovyy_${hash('творог тестовый')}_2`, name: 'Творог тестовый 9%', place: 'Дом', kind: 'home', options: null, archived: true }),
+    // Deleted: its id is used again.
+    item({ id: `h_kasha_testovaya_${hash('каша тестовая')}`, name: 'Каша тестовая', place: 'Дом', kind: 'home', options: null, deleted: true }),
+    item({ id: 'kafe_test_borsch', name: 'Борщ тестовый', place: 'Кафе Тест', kcal: 300, protein: 12, fat: 14, carbs: 30, options: OPTIONS, tags: 'суп' }),
+  ];
+  // [the row ChatGPT appends, the block it prints]
+  const same = [
+    [dish({ name: 'Творог тестовый', portion: '200' }), 'Блюдо: Творог тестовый\nПорция: 200 г\nКкал: 410 · Белки: 22 · Жиры: 18 · Углеводы: 40\nКомментарий: оценка по фото'],
+    [dish({ name: 'Каша тестовая', portion: '', comment: '' }), 'Блюдо: Каша тестовая\nКкал: 410 ккал · Белки: 22 г · Жиры: 18 г · Углеводы: 40 г'],
+    [dish({ name: 'борщ ТЕСТОВЫЙ', place: 'кафе тест', portion: '350', kcal: '290,5', protein_g: '12', fat_g: '14', carbs_g: '30', comment: '' }), 'Место: кафе тест\nБлюдо: борщ ТЕСТОВЫЙ\nПорция: 350\nКкал: 290,5; Б: 12; Ж: 14; У: 30'],
+    [dish({ name: 'Морс тестовый', unit: 'ml', per: '100', portion: '500', kcal: '45', protein_g: '0', fat_g: '0', carbs_g: '11', comment: '' }), 'Блюдо: Морс тестовый\nНа: 100 мл\nПорция: 500 мл\nКкал: 45 · Белки: 0 · Жиры: 0 · Углеводы: 11'],
+    [dish({ name: 'Тестовые пельмени', unit: 'pcs', portion: '6', comment: '' }), 'Блюдо: Тестовые пельмени\nПорция: 6 шт\nКкал: 410 · Белки: 22 · Жиры: 18 · Углеводы: 40'],
+    [dish({ name: 'Тестовый суп', kcal: '~410' }), 'Блюдо: Тестовый суп\nКкал: ~410 · Белки: 22 · Жиры: 18 · Углеводы: 40'],
+    [dish({ name: 'Творог тестовый', portion: '200' }), 'Блюдо: Творог тестовый\nПорция: 200 г\nКкал: 410 · Белки: 22 · Жиры: 18 · Углеводы: 40\nКомментарий: оценка по фото'],
+  ];
+  sync({ foodItems: catalog });
+  for (const [row] of same) chatgpt(gas, row);
+  const res = sync();
+  const plan = planFoodPaste(same.map(([, block]) => block).join('\n\n'), new Map(catalog.map((x) => [x.id, x])));
+  assert.deepEqual(plan.rows.map((r) => (r.action === 'reject' ? `отклонён: ${r.errors.join('; ')}` : INBOX_ACTION[r.action])), inbox(gas).map((r) => r.result));
+  assert.deepEqual(plan.rows.map((r) => r.action), ['create', 'create', 'update', 'create', 'create', 'reject', 'same']);
+  const app = new Map(catalog.map((x) => [x.id, x]));
+  for (const i of plan.items) app.set(i.id, { ...i, deleted: false });
+  const sorted = (list) => list.map(pick).sort((a, b) => a.id.localeCompare(b.id));
+  assert.deepEqual(sorted([...app.values()]), sorted(res.pull.foodItems));
+  assert.ok(app.has(`h_tvorog_testovyy_${hash('творог тестовый')}_3`));
+  assert.equal(app.get(`h_kasha_testovaya_${hash('каша тестовая')}`).deleted, false);
+});
+
+test('the instruction for ChatGPT (a dish for the catalog): the same text in the app and in the documentation, its block is what the app reads', () => {
+  const read = (file) => fs.readFileSync(path.join(ROOT, file), 'utf8').replace(/\r\n/g, '\n');
+  const inApp = read('app/js/ui/catalog.js').match(/CHATGPT_FOOD_INSTRUCTION = `([^`]*)`/)[1];
+  const doc = read('docs/NUTRITION_CHATGPT.md');
+  const section = doc.slice(doc.indexOf('### Инструкция для ChatGPT: домашнее блюдо в каталог'));
+  assert.equal(section.match(/```\n([\s\S]*?)\n```/)[1], inApp);
+  assert.match(inApp, /в любом случае выведи блок для вставки в приложение:\nБлюдо: …\n/);
+  // The example block of the documentation is a dish the app takes.
+  const example = doc.slice(doc.indexOf('### Вставка блока с блюдом')).match(/```\n([\s\S]*?)\n```/)[1];
+  assert.deepEqual(planFoodPaste(example, []).rows.map((r) => [r.name, r.action, r.item.portion, r.item.kcal]), [['Гречка с курицей', 'create', 350, 520]]);
 });
 
 test('a runtime without Unicode property escapes still loads the script; names keep Latin and Cyrillic', () => {
