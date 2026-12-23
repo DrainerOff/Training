@@ -69,9 +69,10 @@ export function patternToRegExp(pattern, matchCase = false) {
   return new RegExp(re + end, matchCase ? '' : 'i');
 }
 
-// The longest plain piece of a pattern, lower-cased: a URL without it can't match the pattern.
+// The longest plain ASCII piece of a pattern, lower-cased: a URL without it can't match the pattern.
+// ASCII only: beyond it toLowerCase() and the «i» flag disagree (ς and σ).
 function literalOf(pattern) {
-  return pattern.split(/[*^|]/).reduce((a, b) => (b.length > a.length ? b : a), '').toLowerCase();
+  return pattern.split(/[*^|\u0080-\uffff]/).reduce((a, b) => (b.length > a.length ? b : a), '').toLowerCase();
 }
 
 const COSMETIC = /^(.*?)(#@?\$?\??#|#@?%#|\$\$|\$@\$)(.*)$/;

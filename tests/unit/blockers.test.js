@@ -69,6 +69,8 @@ test('matcher: letter case and wildcards', () => {
   assert.ok(one('/js/*/food.js^', own('js/lib/food.js?v=1')));
   assert.ok(!one('/js/*/food.js^', own('js/food.js')));
   assert.ok(one('*$script,domain=github.io', own('js/main.js')));
+  // The «i» flag equates ς and σ, toLowerCase() does not.
+  assert.ok(one('/ς.js', own('js/σ.js')));
 });
 
 // AdGuard Tracking Protection has 400,000+ rules like these. A RegExp compiled for each one
