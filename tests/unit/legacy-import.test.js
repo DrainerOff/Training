@@ -135,7 +135,8 @@ test('anything unexpected aborts instead of guessing', () => {
 test('no real cells in the repository: every release fixture has the synthetic snapshot; the app has no snapshot', async () => {
   const fs = await import('node:fs');
   const path = await import('node:path');
-  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
+  const { fileURLToPath } = await import('node:url');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
   const synthetic = fs.readFileSync(path.join(root, 'tests/fixtures/synthetic/gsheets-snapshot.js'), 'utf8');
   const releases = path.join(root, 'tests/fixtures/releases');
   const builds = fs.readdirSync(releases).filter((d) => fs.existsSync(path.join(releases, d, 'js/data/gsheets-snapshot.js')));
