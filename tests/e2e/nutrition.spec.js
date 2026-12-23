@@ -126,6 +126,8 @@ test('a day entered by hand offline: kept on the phone, reaches App_Nutrition on
 });
 
 test('ChatGPT through App_NutritionInbox: created, the same «Закрыть день» again changes nothing, a draft never replaces the final, «Вернуть мои»', async ({ page }) => {
+  // «Вернуть мои» is offered for 60 days, so the dates below need their own «today».
+  await page.clock.setFixedTime(new Date('2026-10-23T12:00:00+03:00'));
   const fake = await startFakeGas({ port: 0 });
   try {
     await open(page);
@@ -333,7 +335,8 @@ test('the weekly report from Home, Тело and Питание; the copy for Cha
   await expect(page.getByRole('region', { name: 'Сон' })).toContainText('Сон: за неделю данных нет — недостаточно данных.');
   await page.getByRole('button', { name: 'Скопировать отчёт для ChatGPT' }).click();
   await expect(page.locator('.toast')).toContainText('Скопировано');
-  const text = await page.evaluate(() => navigator.clipboard.readText());
+  // The Windows clipboard gives line ends back as \r\n.
+  const text = (await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, '\n');
   expect(text).toMatch(/^Отчёт за неделю 19 октября — 25 октября, режим: Набор с 1 сентября/);
   expect(text).toContain('Питание:\n- ');
   expect(text).not.toContain('гости у соседа');
