@@ -396,6 +396,13 @@ export function diffText(cur, next, fields) {
     .join(', ');
 }
 
+// «Отменить» leaves alone what was changed after the write (undoFoodImport), and says so.
+const undoWrite = (batch, written, done) => () =>
+  app.store.undoFoodImport(batch).then((n) => {
+    const left = written - n;
+    app.ui.toast(left ? `Отменено: ${n} из ${written}. Изменённые после записи остались` : done);
+  }, fail);
+
 function ImportSheet({ onClose }) {
   const st = app.store.state;
   const [text, setText] = useState('');
@@ -442,7 +449,7 @@ function ImportSheet({ onClose }) {
       const r = await app.store.importFoodCatalog([...plan.add.map((x) => x.item), ...tickedNow.map((c) => c.item)], { file });
       const n = r.added + r.replaced;
       app.ui.toast(`Записано блюд: ${n}`, {
-        action: n ? { label: 'Отменить', fn: () => app.store.undoFoodImport(r.batch).then(() => app.ui.toast('Импорт отменён'), fail) } : null,
+        action: n ? { label: 'Отменить', fn: undoWrite(r.batch, n, 'Импорт отменён') } : null,
         ms: 8000,
       });
       onClose();
@@ -531,7 +538,7 @@ function PasteSheet({ onClose }) {
     try {
       const r = await app.store.importFoodPaste(text);
       app.ui.toast(`Записано блюд: ${r.written}`, {
-        action: r.written ? { label: 'Отменить', fn: () => app.store.undoFoodImport(r.batch).then(() => app.ui.toast('Вставка отменена'), fail) } : null,
+        action: r.written ? { label: 'Отменить', fn: undoWrite(r.batch, r.written, 'Вставка отменена') } : null,
         ms: 8000,
       });
       onClose();

@@ -134,6 +134,31 @@ test('a set of the diary: one tap adds all its dishes, a double tap adds once; �
   expect([after.kcal, after.protein, after.fat, after.carbs, after.status]).toEqual([before.kcal, before.protein, before.fat, before.carbs, before.status]);
 });
 
+// iOS does not keep the scroll place when «Ещё из» grows above the rows (overflow-anchor), so the second
+// touch of a double tap lands on another row.
+test('a double tap at one point adds one set, whatever row has moved under the finger; the next tap elsewhere counts', async ({ page }) => {
+  await withLunch(page, '2026-12-16T13:05:00');
+  await clock(page, '2026-12-15T19:00:00');
+  await eat(page, 'home_omlet', 'mg_shake', 'bg_burger', 'bg_fries', 'bg_cola');
+  await clock(page, '2026-12-16T13:05:00');
+  await page.addStyleTag({ content: '* { overflow-anchor: none !important; }' });
+  const sheet = await openPicker(page);
+  const row = sheet.getByRole('list', { name: 'Наборы' }).locator('.food-pick__main').filter({ hasText: LUNCH_NAME });
+  await row.evaluate((e) => e.scrollIntoView({ block: 'center' }));
+  const box = await row.boundingBox();
+  const [x, y] = [box.x + 80, box.y + box.height / 2];
+  const under = () => page.evaluate(([a, b]) => document.elementFromPoint(a, b)?.closest('.food-pick')?.querySelector('.row__title')?.textContent, [x, y]);
+  await page.touchscreen.tap(x, y);
+  await expect.poll(under).not.toBe(LUNCH_NAME);
+  await page.touchscreen.tap(x, y);
+  await page.waitForTimeout(700);
+  expect((await names(page, '2026-12-16')).map((n) => n[0])).toEqual(['Котлета по-киевски', 'Картофельное пюре', 'Люля-кебаб из курицы']);
+  await expect(page.locator('.toast')).toContainText('Добавлено: Котлета по-киевски + Картофельное пюре');
+  // The same point later is a tap again.
+  await page.touchscreen.tap(x, y);
+  await expect.poll(async () => (await names(page, '2026-12-16')).length).toBeGreaterThan(3);
+});
+
 test('a set of the diary saved under a name, its amount changed, found, eaten with other amounts, deleted and back', async ({ page }) => {
   await withLunch(page, '2026-12-16T13:05:00');
   const sheet = await openPicker(page);

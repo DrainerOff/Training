@@ -649,6 +649,17 @@ test('sets of the diary: the same dish twice is one part with both amounts; one 
   assert.equal(setsFromLog(many.map((x, i) => eat(x, NOON + i)), many, { now }).length, 0);
 });
 
+test('a saved set with a dish archived since keeps how often it was eaten, and stays in «Чем добрать»', () => {
+  const now = at(16, 19);
+  const log = [KIEV, LULA].map((x, i) => eat(x, now - 6 * H + i * MIN));
+  const items = [KIEV, { ...LULA, archived: true }, savedSet('s_din', { name: 'Ужин', place: PLACE, parts: [{ itemId: 'ld_kiev', qty: 1 }, { itemId: 'ld_lula', qty: 1 }] })];
+  assert.deepEqual(savedSets(items, log, { now }).map((s) => [s.item.name, s.count, s.score > 0]), [['Ужин', 1, true]]);
+  const p = pickSets(log, items, { now });
+  assert.deepEqual([p.saved.length, p.history.length], [1, 0], 'and is not offered from the diary next to itself');
+  const day = { date: TODAY, source: 'diary', status: 'draft', kcal: 1000, protein: 100, fat: 0, carbs: 0 };
+  assert.deepEqual(topUp({ day, targets: targets({ kcalMin: 1000, kcalMax: 3000, proteinMin: 160 }), log, items, now }).options.map((o) => o.title), ['Ужин']);
+});
+
 test('sets of the diary: an archived or deleted dish, or a choice that no longer fits, takes the group away', () => {
   const now = NOON + H;
   const log = [eat(KIEV, NOON), eat(PURE, NOON + 1), eat(LULA, NOON + 2)];
@@ -987,6 +998,36 @@ test('a pasted dish: the portion and «На: 100…» give the unit; only units 
   assert.deepEqual(errors('Порция: 6 шт\nНа: 100 г', /Порция.*/), ['порция: не число'], 'six pieces are not six grams');
   assert.deepEqual(errors('На: 100', /Порция.*/), ['на 100: только для ml или g']);
   assert.deepEqual(errors('На: 350 г', /Порция.*/), ['на: portion или 100']);
+});
+
+test('a pasted dish: values under «На 100 г:» and «На порцию:» are told apart, never 100 g taken for the portion', () => {
+  const lines = (kcal, p, f, c) => `Ккал: ${kcal} · Белки: ${p} · Жиры: ${f} · Углеводы: ${c}`;
+  const per100 = lines(150, 8, 6, 16);
+  const whole = lines(525, 28, 21, 56);
+  const got = (text) => {
+    const x = parseOne(`Блюдо: Плов\nПорция: 350 г\n${text}`);
+    return [x.per, x.unit, x.portion, x.kcal, x.protein_g, x.fat_g, x.carbs_g];
+  };
+  const PORTION = ['portion', 'portion', '350', '525', '28', '21', '56'];
+  const HUNDRED = ['100', 'g', '350', '150', '8', '6', '16'];
+  assert.deepEqual(got(`На 100 г:\n${per100}\n\nНа порцию (350 г):\n${whole}`), PORTION);
+  assert.deepEqual(got(`**На порцию:**\n${whole}\n**На 100 г:**\n${per100}`), PORTION);
+  assert.deepEqual(got(`${whole}\nНа 100 г:\n${per100}`), PORTION, 'the first values are of the portion');
+  for (const head of ['На 100 г:', 'КБЖУ на 100 г:', '**КБЖУ (на 100 грамм)**', '- Пищевая ценность на 100г', 'Порция 350 г, значения на 100 г']) assert.deepEqual(got(`${head}\n${per100}`), HUNDRED, head);
+  assert.deepEqual(got(`На 100 г: ${per100}`), HUNDRED, 'in one line');
+  assert.deepEqual(got(`На 100 г: ${per100}\nНа порцию: ${whole}`), PORTION);
+  const two = parseFoodBlock(`Блюдо: Морс\nНа 100 мл:\n${lines(45, 0, 0, 11)}\n\nБлюдо: Плов\n${whole}`);
+  assert.deepEqual(two.map((b) => [b.input.per, b.input.unit, b.input.kcal]), [['100', 'ml', '45'], ['portion', 'portion', '525']], 'the next dish starts anew');
+  assert.equal(parseOne(`${BLOCK}, рис на 100 г воды`).per, 'portion', 'a comment says nothing about the values');
+});
+
+test('a pasted dish: a comment written as a list under «Комментарий:» is kept', () => {
+  const note = (text) => parseOne(`${BLOCK.replace(/\nКомментарий.*/, '')}\n${text}`).comment;
+  assert.equal(note('Комментарий:\n- рис 200 г\n- масло: 10 г\n* соус на порцию 20 г\n\nЕсли нужно, пересчитаю.'), 'рис 200 г, масло: 10 г, соус на порцию 20 г');
+  assert.equal(note('**Комментарий:**\n\n1. рис 200 г\n2) масло 10 г'), 'рис 200 г, масло 10 г');
+  assert.equal(note('Комментарий:'), '');
+  const list = parseFoodBlock('Блюдо: Плов\nКомментарий:\n- рис\nПорция: 300 г\nКкал: 100\nБлюдо: Суп\nКкал: 50');
+  assert.deepEqual(list.map((b) => [b.name, b.input.comment, b.input.portion, b.input.kcal]), [['Плов', 'рис', '300', '100'], ['Суп', '', '', '50']]);
 });
 
 test('several pasted dishes: each starts at «Блюдо»; «Место» above the dish belongs to it', () => {

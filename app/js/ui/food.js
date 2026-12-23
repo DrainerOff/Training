@@ -30,6 +30,7 @@ const MAX_FOUND = 40;
 const MAX_MORE = 6;
 const LONG_PRESS_MS = 500;
 const DOUBLE_TAP_MS = 600;
+const SAME_POINT_PX = 24;
 const PCTS = [25, 50, 75, 100];
 const TODAY_REFRESH_MS = 15000;
 
@@ -268,19 +269,23 @@ function Picker({ date, onClose }) {
     <div class="food-picker">
       <div class="food-search">
         <input class="input" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
-          aria-label="Поиск еды" placeholder="Блюдо или место" value=${query} onInput=${(e) => setQuery(e.currentTarget.value)} />
+          aria-label="Поиск еды" placeholder="Блюдо или место" value=${query} onInput=${(e) => { forgetTap(); setQuery(e.currentTarget.value); }} />
       </div>
       ${body}
     </div>
   <//>`;
 }
 
-// The last tap per row, for the double-tap guard (a row may move between sections after a tap).
-const lastTap = new Map();
-function repeatedTap(key) {
+// The double-tap guard: the same row (it may move between sections after a tap), or the same point of
+// the screen, where another row may be by then («Ещё из» grows above the list).
+let lastTap = null;
+const forgetTap = () => (lastTap = null);
+function repeatedTap(key, e = null) {
   const t = performance.now();
-  if (t - (lastTap.get(key) ?? -Infinity) < DOUBLE_TAP_MS) return true;
-  lastTap.set(key, t);
+  const at = e?.detail ? [e.clientX, e.clientY] : null; // a click from the keyboard has no point
+  const was = lastTap;
+  if (was && t - was.t < DOUBLE_TAP_MS && (was.key === key || (at && was.at && Math.hypot(at[0] - was.at[0], at[1] - was.at[1]) < SAME_POINT_PX))) return true;
+  lastTap = { key, t, at };
   return false;
 }
 
@@ -323,8 +328,8 @@ function useLongPress(fn) {
 // A row of the picker: a tap, and «…» or a long press for the sheet with the amounts.
 function PickLine({ name, moreLabel, tapKey, onTap, onMore, children }) {
   const [press, longPressed] = useLongPress(onMore);
-  const tap = () => {
-    if (longPressed() || repeatedTap(tapKey)) return;
+  const tap = (e) => {
+    if (longPressed() || repeatedTap(tapKey, e)) return;
     onTap();
   };
   return html`<li class="food-pick">

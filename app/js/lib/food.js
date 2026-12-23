@@ -846,10 +846,11 @@ function mergeRows(rows) {
 }
 
 // Meals of the diary: entries of one date and place within `windowMin` minutes of the first one.
-// Equal meals (partsKey + place) are one group; amounts and order come from the latest.
+// Equal meals (partsKey + place) are one group; amounts and order come from the latest. A meal with a
+// dish archived since is marked: it counts for the saved set, but is not offered from the diary.
 function mealGroups(log, items, { now, days = 60, windowMin = 30, dayStart = 7 }) {
   const from = now - days * DAY;
-  const live = new Map(liveItems(items).map((i) => [i.id, i]));
+  const byId = new Map(listOf(items).filter(Boolean).map((i) => [i.id, i]));
   const byPlace = new Map();
   for (const e of listOf(log)) {
     // One more day is read, so that a meal on the edge is seen whole and then left out whole.
@@ -872,7 +873,7 @@ function mealGroups(log, items, { now, days = 60, windowMin = 30, dayStart = 7 }
   const groups = new Map();
   for (const meal of meals.sort((a, b) => a[0].at - b[0].at)) {
     if (meal[0].at < from) continue;
-    const resolved = resolveParts(meal, live);
+    const resolved = resolveParts(meal, byId);
     if (resolved.missing.length) continue;
     const rows = mergeRows(resolved.rows);
     if (rows.length < MIN_SET_PARTS || rows.length > MAX_SET_PARTS) continue;
@@ -882,17 +883,17 @@ function mealGroups(log, items, { now, days = 60, windowMin = 30, dayStart = 7 }
     const was = groups.get(key);
     groups.set(key, {
       key, same, place: str(last.place), parts: partsOf(rows), rows, last: last.at,
-      count: (was?.count || 0) + 1, score: (was?.score || 0) + timeScore(meal[0].at, now),
+      count: (was?.count || 0) + 1, score: (was?.score || 0) + timeScore(meal[0].at, now), archived: rows.some((r) => r.item.archived),
     });
   }
   return [...groups.values()].sort((a, b) => b.score - a.score || b.count - a.count || b.last - a.last);
 }
 
-const publicGroup = ({ same, ...g }) => g;
+const publicGroup = ({ same, archived, ...g }) => g;
 
 // Sets offered from the diary: [{ key, place, parts, rows, count, score, last }]; once is enough.
 export function setsFromLog(log, items, { limit = 5, ...opts } = {}) {
-  return mealGroups(log, items, opts).slice(0, limit).map(publicGroup);
+  return mealGroups(log, items, opts).filter((g) => !g.archived).slice(0, limit).map(publicGroup);
 }
 
 // Saved sets with how often the same parts were eaten together, at any place. A set with a missing
@@ -921,7 +922,7 @@ function savedAndHistory(log, items, opts) {
   const groups = mealGroups(log, items, opts);
   const saved = savedGroups(items, groups);
   const known = new Set(saved.map((s) => s.same));
-  return { saved, history: groups.filter((g) => !known.has(g.same)) };
+  return { saved, history: groups.filter((g) => !g.archived && !known.has(g.same)) };
 }
 
 // The saved sets, and those of the diary that are not saved yet.
@@ -1363,6 +1364,17 @@ function valueEnd(s, startsKey) {
   return -1;
 }
 
+// «На 100 г:», «КБЖУ (на 100 г)», «На порцию (350 г):» — what the values after it are for, when ChatGPT
+// gives them for both. A line with values of its own before these words is not a header.
+const SECTION_RE = /(^|[^\p{L}])на\s+(?:100\s*(г\p{L}*|g|мл|ml)?(?![\p{L}\d])|(?:(?:1|одну|всю)\s+)?порци[юи](?!\p{L})(?:\s*\([^)]*\))?)/iu;
+function sectionOf(line) {
+  const m = line.match(SECTION_RE);
+  if (!m || /[:=]|ккал|калори/i.test(line.slice(0, m.index))) return null;
+  const rest = line.slice(m.index + m[0].length).replace(/^[\s*_):.—–-]+/, '');
+  if (rest && !blockPairs(rest).length) return null;
+  return { per: /100/.test(m[0]) ? `100 ${m[2] || 'г'}` : 'portion', rest };
+}
+
 // The [key, value] pairs of one line. Markdown and list marks before the first word are dropped.
 function blockPairs(line) {
   const out = [];
@@ -1413,13 +1425,25 @@ function blockInput(name, v) {
   };
 }
 
+const MACRO_KEYS = ['kcal', 'protein_g', 'fat_g', 'carbs_g'];
+
+// The four numbers come from one section: those of the portion, or without a header, or for 100.
+function withSection({ by, ...values }) {
+  const order = ['portion', '', ...Object.keys(by).filter((s) => s.startsWith('100'))];
+  const s = order.find((x) => by[x]?.kcal != null) ?? order.find((x) => by[x]);
+  if (!s) return { ...values, ...by[''] };
+  return { ...values, ...by[s], per: s };
+}
+
 // The pasted text → [{ line, name, input }], `input` for normalizeFoodInbox. The first value of a key
-// counts. Lines above the first «Блюдо» belong to it. Further on a dish starts at its «Блюдо», and
+// counts. A comment left empty after its colon goes on as a list on the next lines, up to an empty one. Lines above the first «Блюдо» belong to it. Further on a dish starts at its «Блюдо», and
 // «Место» right above it is its own when it cannot be of the dish before: that one has a place, or an
 // empty line is between them.
 export function parseFoodBlock(text) {
   const blocks = [];
-  let values = {}; // of the current dish (of the first one before its «Блюдо»)
+  let values = { by: {} }; // of the current dish (of the first one before its «Блюдо»)
+  let section = '';
+  let list = null; // the lines of a comment written as a list
   let place = null; // a «Место» whose dish is not known yet
   let gap = false;
   const settle = () => {
@@ -1429,24 +1453,41 @@ export function parseFoodBlock(text) {
   String(text ?? '').split(/\r\n?|\n/).forEach((line, i) => {
     if (!line.trim()) {
       if (!has(values, 'place')) settle();
+      if (list?.length) list = null;
       gap = true;
       return;
     }
-    for (const [key, value] of blockPairs(line)) {
+    const head = sectionOf(line);
+    if (head) section = head.per;
+    const pairs = blockPairs(head ? head.rest : line);
+    if (list && !head && !pairs.length) {
+      const text = line.replace(/^[\s*_•·-]*(?:\d+[.)]\s+)?/, '').replace(/[\s*_`]+$/, '');
+      if (text) values.comment = [...list, text].join(', ');
+      if (text) list.push(text);
+    } else list = null;
+    for (const [key, value] of pairs) {
       if (key === 'name') {
-        if (blocks.length) values = place == null ? {} : { place };
+        if (blocks.length) {
+          values = { by: {}, ...(place == null ? {} : { place }) };
+          section = '';
+        }
         place = null;
         blocks.push({ line: i + 1, name: value, values });
       } else if (key === 'place' && blocks.length && (gap || has(values, 'place'))) place = value;
       else {
         settle();
-        if (!has(values, key)) values[key] = value;
+        if (!values.by[section]) values.by[section] = {};
+        const box = MACRO_KEYS.includes(key) ? values.by[section] : values;
+        if (!has(box, key)) {
+          box[key] = value;
+          if (key === 'comment' && !value) list = [];
+        }
       }
     }
     gap = false;
   });
   settle();
-  return blocks.map((b) => ({ line: b.line, name: b.name, input: blockInput(b.name, b.values) }));
+  return blocks.map((b) => ({ line: b.line, name: b.name, input: blockInput(b.name, withSection(b.values)) }));
 }
 
 // What the pasted text would do to the catalog, block by block on a working copy: the same dish twice

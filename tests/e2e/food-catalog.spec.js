@@ -409,6 +409,18 @@ test('«Вставить из ChatGPT»: the preview of all four outcomes, nothi
   await toast(page).getByRole('button', { name: 'Отменить' }).click();
   await expect.poll(() => liveIds(page)).toEqual(before);
   expect(await item(page, ragu)).toMatchObject({ kcal: 380, fat: 14 });
+  await expect(toast(page)).toContainText('Вставка отменена');
+
+  // A dish changed after the paste stays when it is undone, and the message says so.
+  await page.locator('main').getByRole('button', { name: 'Вставить из ChatGPT' }).click();
+  await text.fill(pasteText('Суп'));
+  await sheet.getByRole('button', { name: 'Записать 2 блюда' }).click();
+  await expect(toast(page)).toContainText('Записано блюд: 2');
+  await page.evaluate((id) => window.__trainer.store.saveFoodItem({ kcal: 430 }, { id }), ragu);
+  await toast(page).getByRole('button', { name: 'Отменить' }).click();
+  await expect(toast(page)).toContainText('Отменено: 1 из 2. Изменённые после записи остались');
+  expect(await item(page, ragu)).toMatchObject({ kcal: 430, fat: 18 });
+  expect(await liveIds(page)).toEqual(before);
 
   // The instruction that makes ChatGPT print such a block.
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: base.replace(/\/$/, '') });
