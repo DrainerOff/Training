@@ -663,3 +663,33 @@ test('backup: the catalog and the diary go out and come back; a phone loads them
   assert.deepEqual([...reloaded.state.foodLog.values()], [...store.state.foodLog.values()]);
   assert.equal(reloaded.foodEntries(TODAY).length, 2);
 });
+
+test('a paste from ChatGPT: written in one transaction by the catalog as it is now, undone as an import', async () => {
+  const { store, adapter, tick } = await setup();
+  const block = (name, kcal = 520) => `Блюдо: ${name}\nПорция: 350 г\nКкал: ${kcal} · Белки: 38 · Жиры: 14 · Углеводы: 58`;
+  const pure = store.state.foodItems.get('st_pure');
+  const text = [block('Гречка с курицей'), `${block(pure.name.toUpperCase())}\nМесто: ${pure.place}`, block('Суп', 900), block('Гречка с курицей')].join('\n');
+  const writes = adapter.writes.length;
+  const r = await store.importFoodPaste(text);
+  assert.deepEqual({ ...r, batch: '' }, { create: 1, update: 1, same: 1, reject: 1, written: 2, batch: '' });
+  assert.equal(adapter.writes.length, writes + 1);
+  const made = [...store.state.foodItems.values()].find((i) => i.name === 'Гречка с курицей');
+  assert.deepEqual([made.kind, made.source, made.confidence, made.portion, made.kcal, made.deleted], ['home', 'chatgpt', 'low', 350, 520, false]);
+  assert.ok(store.state.outbox.has(`foodItems:${made.id}`), 'queued for the sheet');
+  assert.deepEqual([store.state.foodItems.get('st_pure').kcal, store.state.foodItems.get('st_pure').kind], [520, pure.kind]);
+  assert.equal(store.state.kv.foodImports.at(-1).file, 'ChatGPT');
+
+  // The same text again writes nothing.
+  tick(1000);
+  const again = await store.importFoodPaste(text);
+  assert.deepEqual([again.create, again.update, again.same, again.reject, again.written], [0, 0, 3, 1, 0]);
+  assert.equal(adapter.writes.length, writes + 1);
+
+  assert.equal(await store.undoFoodImport(r.batch), 2);
+  assert.equal(store.state.foodItems.get(made.id).deleted, true);
+  assert.deepEqual([store.state.foodItems.get('st_pure').name, store.state.foodItems.get('st_pure').kcal], [pure.name, pure.kcal]);
+  // The deleted element's id is used again.
+  tick(1000);
+  assert.equal((await store.importFoodPaste(block('Гречка с курицей'))).create, 1);
+  assert.equal(store.state.foodItems.get(made.id).deleted, false);
+});

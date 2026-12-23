@@ -11,7 +11,7 @@ import { MODES, addDays } from '../lib/phase.js';
 import { FIELDS as NUTRITION_FIELDS, DAY_START_HOUR, nutritionId, applyExternal, accountingDate, parseDate as parseNutritionDate } from '../lib/nutrition.js';
 import {
   normalizeItem, validateOptions, itemDiff, withKeptPresets, manualId, oneTapQty, makeEntry, editEntry, optionsChanged, checkChoice, presetOf,
-  recalcEntry, daySum, diarySig, diaryRecord, takeDiary, daysToClose,
+  recalcEntry, daySum, diarySig, diaryRecord, takeDiary, daysToClose, planFoodPaste,
 } from '../lib/food.js';
 
 export const ENTITIES = ['sessions', 'sets', 'metrics', 'records', 'exercises', 'body', 'sleep', 'phases', 'nutrition', 'nutritionGoals', 'foodItems', 'foodLog'];
@@ -916,6 +916,17 @@ export function createStore(adapter, { now = () => Date.now() } = {}) {
     return out.length;
   }
 
+  // Dishes pasted from ChatGPT (lib/food.js planFoodPaste, the rules of App_FoodInbox) against the
+  // catalog as it is now, in one write; undone as an import (undoFoodImport). The counts are blocks of
+  // the text; `written` is how many elements changed (the same dish twice is one).
+  async function importFoodPaste(text) {
+    const plan = planFoodPaste(text, state.foodItems);
+    const count = { create: 0, update: 0, same: 0, reject: 0 };
+    for (const r of plan.rows) count[r.action]++;
+    const { added, replaced, batch } = await importFoodCatalog(plan.items, { file: 'ChatGPT' });
+    return { ...count, written: added + replaced, batch };
+  }
+
   // «Сохранить как пресет»: a named choice of the configurator (a new one gets an id from its name).
   async function savePreset(itemId, { id = null, name, choice } = {}) {
     const item = liveItem(itemId);
@@ -1354,6 +1365,7 @@ export function createStore(adapter, { now = () => Date.now() } = {}) {
     archiveFoodItem,
     importFoodCatalog,
     undoFoodImport,
+    importFoodPaste,
     savePreset,
     deletePreset,
     addFood,

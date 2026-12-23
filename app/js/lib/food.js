@@ -1059,11 +1059,16 @@ const bare = (item) => {
 };
 
 // A normalized inbox entry against the catalog: the same name + place (ignoring case and «ё»,
-// archived items too) → that item is updated; otherwise a new 'home' item. The returned item has no
-// updatedAt — the caller stamps it (`at` is accepted for symmetry with the other rules).
+// archived items too) → that item is updated; otherwise a new 'home' item. A live element keeps its
+// id, so a new dish whose id is taken gets the next free «_2», «_3»…; the id of a deleted element is
+// used again (as applyFoodInbox_ in Code.gs). A set is never matched, unlike in Code.gs: a pasted
+// «Обед» would otherwise overwrite the values of the set «Обед» and no dish would appear.
+// The returned item has no updatedAt — the caller stamps it (`at` is accepted for symmetry with the
+// other rules).
 export function applyFoodInbox(items, entry, { at } = {}) {
   const key = `${normText(entry.name)}|${normText(entry.place)}`;
-  const cur = listOf(items).find((i) => i && !i.deleted && `${normText(i.name)}|${normText(i.place)}` === key);
+  const live = listOf(items).filter((i) => i && !i.deleted);
+  const cur = live.find((i) => i.kind !== 'set' && `${normText(i.name)}|${normText(i.place)}` === key);
   const values = {
     name: entry.name, place: entry.place, unit: entry.unit, portion: entry.portion ?? null, per: entry.per,
     kcal: entry.kcal, protein: entry.protein, fat: entry.fat, carbs: entry.carbs,
@@ -1073,10 +1078,156 @@ export function applyFoodInbox(items, entry, { at } = {}) {
     const next = { ...bare(cur), ...values };
     return itemDiff(cur, next).length ? { action: 'update', item: next } : { action: 'same', item: bare(cur) };
   }
+  const taken = new Set(live.map((i) => i.id));
+  const base = inboxId(entry.name, entry.place);
+  let id = base;
+  for (let n = 2; taken.has(id); n++) id = `${base}_${n}`;
   const item = {
-    id: inboxId(entry.name, entry.place), name: entry.name, place: entry.place, kind: 'home', unit: entry.unit, portion: entry.portion ?? null,
+    id, name: entry.name, place: entry.place, kind: 'home', unit: entry.unit, portion: entry.portion ?? null,
     per: entry.per, kcal: entry.kcal, protein: entry.protein, fat: entry.fat, carbs: entry.carbs, defaultQty: null, options: null,
     source: 'chatgpt', confidence: 'low', note: values.note, tags: '', archived: false,
   };
   return { action: 'create', item };
+}
+
+// A block pasted from ChatGPT, one per dish; a new one starts at «Блюдо»:
+//   Блюдо: Гречка с курицей
+//   Место: Дом
+//   Порция: 350 г
+//   Ккал: 520 · Белки: 38 · Жиры: 14 · Углеводы: 58
+//   Комментарий: 200 г гречки, 150 г грудки, 10 г масла
+// «На: 100 г» / «На: 100 мл» — the values are for 100; without it, for the portion.
+const BLOCK_KEYS = [
+  ['name', 'блюдо|название(?: блюда)?|name|dish'],
+  ['place', 'место|place'],
+  ['portion', 'порция|вес порции|portion'],
+  ['per', 'на|per'],
+  ['kcal', 'ккал|калори[ия]|калорийность|kcal|calories'],
+  ['protein_g', 'б|белки?|белок|protein(?:_g)?'],
+  ['fat_g', 'ж|жиры?|fat(?:_g)?'],
+  ['carbs_g', 'у|углеводы?|carbs?(?:_g)?'],
+  ['comment', 'комментарий|коммент|заметка|comment|note'],
+].map(([key, words]) => [key, new RegExp(`^[\\s*_]*(?:${words})(?:\\s*,\\s*(?:г|ккал)|\\s*\\((?:г|ккал)\\))?[\\s*_]*[:=][\\s*_]*`, 'iu')]);
+const isKey = (s) => BLOCK_KEYS.some(([, re]) => re.test(s));
+const isAnyKey = (s) => isKey(s) || /^[\s*_]*\p{L}[^:=·•;|]*[:=]/u.test(s);
+const AMOUNT_RE = /^(.*?)\s*(г|гр|грамм\p{L}*|g|мл|ml|шт|штук\p{L}*|pcs)\.?$/iu;
+
+// Where the value ends: the first separator with a key after it (a comma inside «12,5» has none).
+function valueEnd(s, startsKey) {
+  for (const m of s.matchAll(/[·•;|,]/g)) if (startsKey(s.slice(m.index + 1))) return m.index;
+  return -1;
+}
+
+// The [key, value] pairs of one line. Markdown and list marks before the first word are dropped.
+function blockPairs(line) {
+  const out = [];
+  let rest = line.replace(/^[^\p{L}]+/u, '');
+  while (rest) {
+    const found = BLOCK_KEYS.find(([, re]) => re.test(rest));
+    if (!found) {
+      const next = valueEnd(rest, isKey);
+      if (next < 0) break;
+      rest = rest.slice(next + 1);
+      continue;
+    }
+    const [key, re] = found;
+    rest = rest.replace(re, '');
+    if (key === 'comment') {
+      out.push([key, rest.replace(/[\s*_`]+$/, '')]);
+      break;
+    }
+    // A name may hold «·» or «соус: …»; after a number any other key ends the value («Клетчатка: 5»).
+    const end = valueEnd(rest, key === 'name' || key === 'place' ? isKey : isAnyKey);
+    out.push([key, (end < 0 ? rest : rest.slice(0, end)).replace(/[\s*_`·•;|,]+$/, '')]);
+    rest = end < 0 ? '' : rest.slice(end + 1);
+  }
+  return out;
+}
+
+// The values of one block → the columns of App_FoodInbox. Only units are cut off: «~520», «500-550»
+// or «350 кг» stay as they are and are refused by normalizeFoodInbox.
+function blockInput(name, v) {
+  const amount = (raw) => {
+    const m = str(raw).match(AMOUNT_RE);
+    return m ? { n: m[1], unit: /^[гg]/i.test(m[2]) ? 'g' : /^[мm]/i.test(m[2]) ? 'ml' : 'pcs' } : { n: str(raw), unit: '' };
+  };
+  const portion = amount(v.portion);
+  const per = /порц|portion/i.test(v.per || '') ? { n: '', unit: '' } : amount(str(v.per).replace(/^на\s+/i, ''));
+  let unit = portion.unit === 'pcs' ? 'pcs' : 'portion';
+  if (per.n) {
+    unit = per.unit || (portion.unit === 'pcs' ? '' : portion.unit);
+    // Pieces say nothing about grams: «6 шт» must not become a portion of 6 g.
+    if (portion.unit === 'pcs') portion.n = str(v.portion);
+  }
+  const grams = (raw) => str(raw).replace(/(\d)\s*(?:г|гр|грамм\p{L}*|g)\.?$/iu, '$1');
+  return {
+    name, place: str(v.place), unit, portion: portion.n, per: per.n || 'portion',
+    kcal: str(v.kcal).replace(/(\d)\s*(?:ккал|kcal|калори\p{L}*)\.?$/iu, '$1'),
+    protein_g: grams(v.protein_g), fat_g: grams(v.fat_g), carbs_g: grams(v.carbs_g), comment: str(v.comment),
+  };
+}
+
+// The pasted text → [{ line, name, input }], `input` for normalizeFoodInbox. The first value of a key
+// counts. Lines above the first «Блюдо» belong to it. Further on a dish starts at its «Блюдо», and
+// «Место» right above it is its own when it cannot be of the dish before: that one has a place, or an
+// empty line is between them.
+export function parseFoodBlock(text) {
+  const blocks = [];
+  let values = {}; // of the current dish (of the first one before its «Блюдо»)
+  let place = null; // a «Место» whose dish is not known yet
+  let gap = false;
+  const settle = () => {
+    if (place != null && !has(values, 'place')) values.place = place;
+    place = null;
+  };
+  String(text ?? '').split(/\r\n?|\n/).forEach((line, i) => {
+    if (!line.trim()) {
+      if (!has(values, 'place')) settle();
+      gap = true;
+      return;
+    }
+    for (const [key, value] of blockPairs(line)) {
+      if (key === 'name') {
+        if (blocks.length) values = place == null ? {} : { place };
+        place = null;
+        blocks.push({ line: i + 1, name: value, values });
+      } else if (key === 'place' && blocks.length && (gap || has(values, 'place'))) place = value;
+      else {
+        settle();
+        if (!has(values, key)) values[key] = value;
+      }
+    }
+    gap = false;
+  });
+  settle();
+  return blocks.map((b) => ({ line: b.line, name: b.name, input: blockInput(b.name, b.values) }));
+}
+
+// What the pasted text would do to the catalog, block by block on a working copy: the same dish twice
+// is created, then updated or left alone. `before` is the element as it was before that block;
+// `items` are the elements to write in the end (one per dish, those that differ from the catalog).
+export function planFoodPaste(text, items) {
+  if (!str(text)) return { rows: [], items: [] };
+  const blocks = parseFoodBlock(text);
+  if (!blocks.length) {
+    const errors = ['нет строки «Блюдо: …»'];
+    if (/^[^\p{L}\n]*(?:дата|date)[\s*_]*[:=]/imu.test(text)) errors.push('итог дня вставляется в «Питание → Вставить из ChatGPT»');
+    return { rows: [{ line: 1, name: '', place: '', action: 'reject', errors, item: null, before: null }], items: [] };
+  }
+  const start = new Map(listOf(items).filter(Boolean).map((i) => [i.id, i]));
+  const work = new Map(start);
+  const touched = new Set();
+  const rows = blocks.map(({ line, name, input }) => {
+    const n = normalizeFoodInbox(input);
+    if (!n.ok) return { line, name, place: input.place || 'Дом', action: 'reject', errors: n.errors, item: null, before: null };
+    const { action, item } = applyFoodInbox(work, n.entry);
+    const before = action === 'create' ? null : work.get(item.id);
+    if (action !== 'same') {
+      work.set(item.id, { ...item, deleted: false });
+      touched.add(item.id);
+    }
+    return { line, name: item.name, place: item.place, action, errors: [], item, before };
+  });
+  const write = [...touched].filter((id) => !start.has(id) || start.get(id).deleted || itemDiff(start.get(id), work.get(id)).length).map((id) => bare(work.get(id)));
+  return { rows, items: write };
 }
