@@ -1,7 +1,7 @@
 // «Питание → Каталог еды» (v1.9.0): the CSV import through its sheet (the plan first: new / the same /
 // different / errors; nothing written before «Записать»; undo), a re-import that keeps presets made in
 // the app, an item added by hand (a drink per 100 ml), edited, archived and restored, the item card,
-// 320 px, and a 600-row file. Synthetic catalog only (tests/fixtures/synthetic/food-catalog.csv).
+// 320 px, a 600-row file, and a dish pasted from ChatGPT (the preview, written, undone). Synthetic catalog only (tests/fixtures/synthetic/food-catalog.csv).
 import { test, expect, devices } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -355,4 +355,100 @@ test('a 600-row file is parsed and planned in under 2 s; written; the same file 
   await sheet.getByLabel('Текст CSV').press('Control+End');
   await sheet.getByLabel('Текст CSV').pressSequentially('\nt_new,Новое,Место 1,dish,portion,100,portion,200');
   await expect(sheet.locator('.nutr-plan')).toHaveText('Новых: 1 · совпадают: 600 · отличаются: 0 · ошибок: 0');
+});
+
+// Four blocks with the four outcomes; the canteen's puree as in the fixture except the kcal.
+const pasteText = (soup) => [
+  '**Блюдо:** Гречка с курицей\nПорция: 350 г\nКкал: 520 · Белки: 38 · Жиры: 14 · Углеводы: 58\nКомментарий: 200 г гречки, 150 г грудки, 10 г масла',
+  'Блюдо: Рагу\nМесто: Дом\nПорция: 300 г\nКкал: 420 · Белки: 24 · Жиры: 18 · Углеводы: 40',
+  'Блюдо: Морс\nНа: 100 мл\nКкал: 45 · Белки: 0 · Жиры: 0 · Углеводы: 11',
+  `Блюдо: ${soup}\nМесто: Кафе Тест\nКкал: 900 · Белки: 38 · Жиры: 14 · Углеводы: 58`,
+].join('\n\n');
+const seedPasted = (page) => page.evaluate(() => window.__trainer.store.importFoodPaste('Блюдо: Рагу\nПорция: 300 г\nКкал: 380 · Белки: 24 · Жиры: 14 · Углеводы: 40\nБлюдо: Морс\nНа: 100 мл\nКкал: 45 · Белки: 0 · Жиры: 0 · Углеводы: 11'));
+const pasteSheet = (page) => page.getByRole('dialog', { name: 'Блюдо из ChatGPT' });
+const nbsp = (s) => s.replace(/\u00a0/g, ' ');
+
+test('«Вставить из ChatGPT»: the preview of all four outcomes, nothing written before «Записать», «Отменить» puts all back', async ({ page, context }) => {
+  await openCatalog(page);
+  // The empty catalog has the button too.
+  await page.locator('main').getByRole('button', { name: 'Вставить из ChatGPT' }).click();
+  await expect(pasteSheet(page).getByRole('button', { name: 'Нечего записывать' })).toBeDisabled();
+  await pasteSheet(page).getByRole('button', { name: 'Закрыть' }).click();
+  await seedPasted(page);
+  const before = await liveIds(page);
+  expect(before.length).toBe(2);
+  const ragu = before.find((id) => id.startsWith('h_ragu'));
+
+  await page.locator('main').getByRole('button', { name: 'Вставить из ChatGPT' }).click();
+  const sheet = pasteSheet(page);
+  const text = sheet.getByLabel('Текст из ChatGPT');
+  await text.fill('Дата: 2026-12-16\nКкал: 3250 · Белки: 160 · Жиры: 90 · Углеводы: 420');
+  await expect(sheet.locator('.warn-line')).toHaveText('нет строки «Блюдо: …»; итог дня вставляется в «Питание → Вставить из ChatGPT»');
+  await expect(sheet.getByRole('button', { name: 'Нечего записывать' })).toBeDisabled();
+
+  await text.fill(pasteText('Суп'));
+  const rows = sheet.getByRole('list', { name: 'Что будет записано' }).getByRole('listitem');
+  await expect(rows.locator('.row__title')).toHaveText(['Гречка с курицей · Дом', 'Рагу · Дом', 'Морс · Дом', 'Суп · Кафе Тест']);
+  await expect(rows.locator('.nutr-tag')).toHaveText(['создан', 'обновлён', 'без изменений', 'отклонён']);
+  const subs = (await rows.locator('.row__sub').allTextContents()).map(nbsp);
+  expect(subs).toEqual([
+    '1 порция, 350 г · ≈520 ккал · Б 38 · Ж 14 · У 58',
+    '1 порция, 300 г · ≈420 ккал · Б 24 · Ж 18 · У 40',
+    'Изменится: ккал 380 → 420, Ж 14 → 18',
+    'на 100 мл · ≈45 ккал · Б 0 · Ж 0 · У 11',
+  ]);
+  await expect(rows.nth(3).locator('.warn-line')).toHaveText('ккал не сходятся с БЖУ (по БЖУ ≈510 ккал)');
+  expect(await liveIds(page)).toEqual(before);
+  expect((await item(page, ragu)).kcal).toBe(380);
+
+  await sheet.getByRole('button', { name: 'Записать 2 блюда' }).click();
+  await expect(sheet).toHaveCount(0);
+  await expect(toast(page)).toContainText('Записано блюд: 2');
+  expect((await liveIds(page)).length).toBe(3);
+  expect(await item(page, ragu)).toMatchObject({ kcal: 420, fat: 18, source: 'chatgpt' });
+  await toast(page).getByRole('button', { name: 'Отменить' }).click();
+  await expect.poll(() => liveIds(page)).toEqual(before);
+  expect(await item(page, ragu)).toMatchObject({ kcal: 380, fat: 14 });
+  await expect(toast(page)).toContainText('Вставка отменена');
+
+  // A dish changed after the paste stays when it is undone, and the message says so.
+  await page.locator('main').getByRole('button', { name: 'Вставить из ChatGPT' }).click();
+  await text.fill(pasteText('Суп'));
+  await sheet.getByRole('button', { name: 'Записать 2 блюда' }).click();
+  await expect(toast(page)).toContainText('Записано блюд: 2');
+  await page.evaluate((id) => window.__trainer.store.saveFoodItem({ kcal: 430 }, { id }), ragu);
+  await toast(page).getByRole('button', { name: 'Отменить' }).click();
+  await expect(toast(page)).toContainText('Отменено: 1 из 2. Изменённые после записи остались');
+  expect(await item(page, ragu)).toMatchObject({ kcal: 430, fat: 18 });
+  expect(await liveIds(page)).toEqual(before);
+
+  // The instruction that makes ChatGPT print such a block.
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: base.replace(/\/$/, '') });
+  await page.locator('main').getByRole('button', { name: 'Вставить из ChatGPT' }).click();
+  await sheet.getByRole('button', { name: 'Скопировать инструкцию' }).click();
+  await expect(toast(page)).toContainText('Скопировано');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toContain('в любом случае выведи блок для вставки в приложение:');
+});
+
+test('320 px: «Вставить из ChatGPT» with every outcome and a long name fits without sideways scrolling', async ({ browser }) => {
+  const context = await browser.newContext({ ...devices['iPhone SE'], locale: 'ru-RU', timezoneId: 'Europe/Moscow' });
+  const page = await context.newPage();
+  try {
+    await openCatalog(page);
+    await seedPasted(page);
+    const wide = () => page.evaluate(() => Math.max(document.scrollingElement.scrollWidth - window.innerWidth, ...[...document.querySelectorAll('.screen, .sheet__body')].map((el) => el.scrollWidth - el.clientWidth)));
+    expect(await wide()).toBeLessThanOrEqual(0);
+    await page.locator('main').getByRole('button', { name: 'Вставить из ChatGPT' }).click();
+    const sheet = pasteSheet(page);
+    await sheet.getByLabel('Текст из ChatGPT').fill(pasteText('Сверхдлинноеназваниебезпробеловдляпроверкипереносастроки'));
+    await expect(sheet.locator('.nutr-tag')).toHaveText(['создан', 'обновлён', 'без изменений', 'отклонён']);
+    await expect(sheet.getByRole('button', { name: 'Записать 2 блюда' })).toBeInViewport();
+    expect(await wide()).toBeLessThanOrEqual(0);
+    for (const row of await sheet.locator('.food-cat__pasted > .row > *').all()) {
+      const box = await row.boundingBox();
+      expect(box.x + box.width).toBeLessThanOrEqual(320);
+    }
+  } finally {
+    await context.close();
+  }
 });

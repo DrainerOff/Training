@@ -3200,6 +3200,23 @@ textarea.nutr-instr {
 .food-other .btn {
   margin-top: 8px;
 }
+/* «Чем добрать» */
+.food-topup__gap {
+  margin: 0 14px 7px;
+  font-weight: 600;
+}
+.food-topup .row__title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.food-topup__plus {
+  display: inline-grid;
+  color: var(--accent-text);
+}
+.food-topup__plus svg {
+  width: 20px;
+  height: 20px;
+}
 .food-time {
   color: var(--steel);
   font-weight: 500;
@@ -3212,10 +3229,10 @@ textarea.nutr-instr {
 }
 /* The picker stays open for the next dish, and a toast («Добавлено · Отменить») would cover a row or
    a button of a food sheet for 5 s: taps on its text go through (only «Отменить» is the toast's own). */
-.shell:has(.food-picker, .food-config, .food-day) .toast {
+.shell:has(.food-picker, .food-config, .food-day, .food-set) .toast {
   pointer-events: none;
 }
-.shell:has(.food-picker, .food-config, .food-day) .toast button {
+.shell:has(.food-picker, .food-config, .food-day, .food-set) .toast button {
   pointer-events: auto;
 }
 /* the picker */
@@ -3275,6 +3292,80 @@ textarea.nutr-instr {
 }
 .rows > li.food-place:last-child > .row[aria-expanded='true'] {
   border-bottom: 1px solid var(--hairline);
+}
+.food-pick .row__title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* the sheet of a set */
+.sheet:has(.food-set) .sheet__foot {
+  flex-wrap: wrap;
+}
+.sheet:has(.food-set) .sheet__foot .btn {
+  flex: 1 1 auto;
+  padding: 0 8px;
+  white-space: nowrap;
+}
+/* name (2 columns) + «×», then what it gives + the amount (2 columns) */
+.food-part {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  gap: 2px 12px;
+  padding: 6px 0 10px;
+  border-bottom: 1px solid var(--hairline);
+}
+.food-part:last-child {
+  border-bottom: 0;
+}
+.food-part > .row__title {
+  grid-column: 1 / 3;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.food-part__remove {
+  justify-self: end;
+  margin-right: -10px;
+  color: var(--steel);
+}
+.food-part__remove svg {
+  width: 20px;
+  height: 20px;
+}
+.food-part > .row__sub {
+  grid-column: 1;
+}
+.food-part__gone {
+  color: var(--bad);
+}
+.food-part__qty {
+  grid-column: 2 / 4;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--steel);
+}
+.food-part__qty .input {
+  width: 72px;
+  min-height: 44px;
+  padding: 8px 10px;
+  text-align: right;
+  background: var(--sheet);
+  color: var(--iron);
+}
+.food-part__qty .input[aria-invalid='true'] {
+  border-color: var(--bad);
+}
+.food-set__found {
+  margin-top: 8px;
+}
+.food-set__found .row:disabled {
+  opacity: 0.5;
+}
+#food-set-name::placeholder {
+  text-overflow: ellipsis;
 }
 /* the amount sheet */
 .food-many[aria-pressed='true']::before {
@@ -3340,8 +3431,12 @@ textarea.nutr-instr {
   font-size: 14px;
   margin: -4px 0 10px;
 }
-.food-cat__actions {
+.screen > .food-cat__actions {
   margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+.food-cat__actions > * {
+  flex: 1 0 auto;
 }
 .food-cat__search .input {
   -webkit-appearance: none;
@@ -3492,4 +3587,24 @@ textarea.food-cat__csv {
 .food-cat__all-errors {
   padding: 4px 0;
   font-size: 14px;
+}
+textarea.food-cat__paste {
+  margin-top: 10px;
+}
+.food-cat__pasted .row {
+  align-items: baseline;
+}
+.food-cat__pasted .row > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.food-cat__pasted .nutr-tag[data-action='reject'] {
+  color: var(--bad);
+}
+.food-cat__reject {
+  grid-column: 1 / -1;
+  margin-top: 0;
+}
+textarea.food-cat__instr {
+  min-height: 120px;
 }

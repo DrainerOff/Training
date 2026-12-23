@@ -1,15 +1,17 @@
-// «Питание → дневник еды»: the today block (calories and protein against the goals, what was eaten),
-// «+ Еда» → the picker (one tap = one portion, «Ещё из места», «Частое», search, all places), the
+// «Питание → дневник еды»: the today block (calories and protein against the goals, «Чем добрать» in
+// the evening, what was eaten), «+ Еда» → the picker (one tap = one portion or one set, «Ещё из места»,
+// «Частое», «Наборы», search, all places), the sheet of a set (its dishes and amounts, save), the
 // amount sheet (amount, the configurator, «съел %», presets) for a new or an eaten dish, and the
 // sheet of one diary day (close / open, «Пересчитать по каталогу»). The rules are in lib/food.js and
 // the store; here only what the owner sees. Numbers with units, no advice.
 
-import { html, useState, useRef, app, openSheet, Sheet, Icon, confirmSheet } from './core.js';
-import { fmtDay, fmtNum } from '../lib/util.js';
+import { html, useState, useRef, useNow, app, openSheet, Sheet, Icon, confirmSheet } from './core.js';
+import { fmtDay, fmtNum, plural } from '../lib/util.js';
 import { LABEL, UNIT, STATUS, SOURCE, nutritionId, amountOf, fmtAmount, dayLine, targets, percent, fmtTarget } from '../lib/nutrition.js';
 import {
   NO_PLACE, UNIT_LABEL, liveItems, rowsOf, presetOf, choiceOf, checkChoice, needsConfig, oneTapQty, entryValues, quickAmounts, fmtQty,
   optsSummary, searchItems, frequent, morePlace, places, lastQty, daySum, recalcEntry, editEntry, optionsChanged, parseNum,
+  ITEM_LIMITS, resolveParts, partsValues, pickSets, searchSets, setTitle, gymBoost, topUp,
 } from '../lib/food.js';
 import { openDay } from './nutrition.js';
 
@@ -18,7 +20,7 @@ const NB = '\u00a0';
 const kcalText = (v, approx = false) => `${approx ? '≈' : ''}${fmtNum(v ?? 0, 0)}${NB}ккал`;
 const proteinText = (v) => (v == null ? '' : `Б${NB}${fmtNum(v, 0)}`);
 // «1 порция», «500 мл», «Б 25» never split at the end of a line; lines break at « · ».
-const glue = (text) => String(text).replace(/(\d) (?=[^\d\s·])/g, `$1${NB}`).replace(/(^|\s)([БЖУ]) (?=\d)/g, `$1$2${NB}`);
+const glue = (text) => String(text).replace(/(\d) (?=[^\d\s·])/g, `$1${NB}`).replace(/(^|\s)([БЖУ]) (?=≈?\d)/g, `$1$2${NB}`);
 const placeName = (place) => (String(place ?? '').trim() ? place : NO_PLACE);
 const rowName = (item, presetId) => {
   const p = presetOf(item, presetId);
@@ -28,7 +30,9 @@ const MAX_FOUND = 40;
 const MAX_MORE = 6;
 const LONG_PRESS_MS = 500;
 const DOUBLE_TAP_MS = 600;
+const SAME_POINT_PX = 24;
 const PCTS = [25, 50, 75, 100];
+const TODAY_REFRESH_MS = 15000;
 
 // ---------------------------------------------------------------- the today block
 
@@ -36,6 +40,7 @@ const PCTS = [25, 50, 75, 100];
 // the entries of the day and «Закрыть день». Values are the nutrition record of the day, whatever its
 // source; another source than the diary is named next to the diary sum.
 export function FoodToday({ date, goal }) {
+  useNow(TODAY_REFRESH_MS); // «Чем добрать» appears at 18:00 on a screen left open
   const st = app.store.state;
   const rec = st.nutrition.get(nutritionId(date));
   const day = rec && !rec.deleted ? rec : null;
@@ -63,12 +68,44 @@ export function FoodToday({ date, goal }) {
           <button type="button" class="btn btn--small" onClick=${() => takeDiary(date)}>Взять из дневника</button>
         </div>`
       : null}
+    <${TopUp} day=${day} t=${t} />
     <h3 class="section-title food-today__title">Записи дня</h3>
     ${entries.length
       ? html`<${EntryRows} entries=${entries} label="Записи дня" />`
       : html`<p class="phase__text">Записей за ${fmtDay(date)} пока нет. «Еда» внизу экрана добавляет блюдо из каталога одним касанием.</p>`}
     ${day?.source === 'diary' ? html`<${DayStatusButton} date=${date} status=${day.status} />` : null}
   </section>`;
+}
+
+// «Чем добрать» (lib/food.js topUp). Only for a day the diary sums: a day of another source stays as it
+// is whatever is added, so a tap there would close nothing.
+function TopUp({ day, t }) {
+  const st = app.store.state;
+  const r = day?.source === 'diary' ? topUp({ day, targets: t, log: st.foodLog, items: st.foodItems, now: Date.now(), dayStart: app.store.dayStart() }) : null;
+  if (!r) return null;
+  const { protein, kcal } = r.gap;
+  const gap = [protein ? `${fmtNum(protein, 0)} г белка` : '', kcal ? `${fmtNum(kcal, 0)} ккал` : ''].filter(Boolean).join(' и ');
+  const line = ({ place, values: v }) => {
+    const gain = protein ? [`+${fmtNum(v.protein ?? 0, 0)} г${NB}белка`, kcalText(v.kcal, v.low)] : [`+${kcalText(v.kcal, v.low)}`, proteinText(v.protein)];
+    return glue([String(place ?? '').trim(), ...gain].filter(Boolean).join(' · '));
+  };
+  const add = (o) => {
+    // One guard for the block: after a tap its rows change, and a double tap would hit another one.
+    if (repeatedTap('top-up')) return;
+    if (o.set) addSet({ parts: o.set.parts, name: o.set.item ? o.title : shortList(o.set.rows, 2, ' + ') });
+    else addDish({ itemId: o.row.item.id, presetId: o.row.presetId });
+  };
+  return html`<h3 class="section-title food-today__title">Чем добрать</h3>
+    <p class="food-topup__gap">${glue(`Не хватает ${gap}`)}</p>
+    <ul class="rows food-topup" aria-label="Чем добрать">
+      ${r.options.map((o) => html`<li key=${o.set ? `set:${o.set.item?.id || `${o.place}|${o.title}`}` : `${o.row.item.id}:${o.row.presetId || ''}`}>
+        <button type="button" class="row" onClick=${() => add(o)}>
+          <span class="row__title">${o.title}</span>
+          <span class="food-topup__plus"><${Icon} name="plus" /></span>
+          <span class="row__sub">${line(o)}</span>
+        </button>
+      </li>`)}
+    </ul>`;
 }
 
 // A big number: integers (a range as a range, «≈» for an approximate day).
@@ -162,6 +199,7 @@ function Picker({ date, onClose }) {
   const log = st.foodLog;
   const q = query.trim();
   const title = day === today ? 'Еда' : `Еда, ${fmtDay(day)}`;
+  const setRow = (s) => html`<${SetRow} key=${`set:${s.key}`} set=${s} date=${date} />`;
   const row = (r, section) => html`<${PickRow} key=${`${section}:${r.item.id}:${r.presetId || ''}`} item=${r.item} presetId=${r.presetId} date=${date} />`;
 
   let body;
@@ -178,8 +216,9 @@ function Picker({ date, onClose }) {
     const counts = new Map();
     for (const e of log.values()) if (!e.deleted && e.at > now - 30 * 86400000) counts.set(e.itemId, (counts.get(e.itemId) || 0) + 1);
     const found = searchItems(items, q, { counts });
-    body = found.length
-      ? html`<ul class="rows" aria-label="Найдено">${found.slice(0, MAX_FOUND).map((r) => row(r, 'found'))}</ul>
+    const sets = searchSets(st.foodItems, q).map(savedView);
+    body = found.length || sets.length
+      ? html`<ul class="rows" aria-label="Найдено">${sets.map(setRow)}${found.slice(0, MAX_FOUND).map((r) => row(r, 'found'))}</ul>
           ${found.length > MAX_FOUND ? html`<p class="muted nutr-small">Показаны первые ${MAX_FOUND} из ${found.length} — уточните запрос.</p>` : null}`
       : html`<div class="food-empty">
           <p>Ничего не нашлось.</p>
@@ -187,7 +226,10 @@ function Picker({ date, onClose }) {
         </div>`;
   } else {
     const more = morePlace(log, items, { now });
-    const freq = frequent(log, items, { now, limit: 8 });
+    const dayStart = app.store.dayStart();
+    const freq = frequent(log, items, { now, limit: 8, boost: gymBoost([...st.sessions.values()], { now, dayStart }) });
+    const picked = pickSets(log, st.foodItems, { now, dayStart });
+    const sets = [...picked.saved.map(savedView), ...picked.history.map(historyView)];
     const moreRows = more ? (allMore ? more.rows : more.rows.slice(0, MAX_MORE)) : [];
     const toggle = (p) => {
       const next = new Set(open);
@@ -204,6 +246,9 @@ function Picker({ date, onClose }) {
               : null}`
         : null}
       ${freq.length ? html`<h3 class="section-title">Частое</h3><ul class="rows" aria-label="Частое">${freq.map((r) => row(r, 'freq'))}</ul>` : null}
+      <h3 class="section-title">Наборы</h3>
+      ${sets.length ? html`<ul class="rows" aria-label="Наборы">${sets.map(setRow)}</ul>` : null}
+      <button type="button" class="btn btn--block btn--quiet" onClick=${() => openSet(null, date)}>Собрать набор</button>
       <h3 class="section-title">Все места</h3>
       <ul class="rows" aria-label="Все места">
         ${places(items).map(({ place, count }) => {
@@ -224,15 +269,25 @@ function Picker({ date, onClose }) {
     <div class="food-picker">
       <div class="food-search">
         <input class="input" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
-          aria-label="Поиск еды" placeholder="Блюдо или место" value=${query} onInput=${(e) => setQuery(e.currentTarget.value)} />
+          aria-label="Поиск еды" placeholder="Блюдо или место" value=${query} onInput=${(e) => { forgetTap(); setQuery(e.currentTarget.value); }} />
       </div>
       ${body}
     </div>
   <//>`;
 }
 
-// The last tap per row, for the double-tap guard (a row may move between sections after a tap).
-const lastTap = new Map();
+// The double-tap guard: the same row (it may move between sections after a tap), or the same point of
+// the screen, where another row may be by then («Ещё из» grows above the list).
+let lastTap = null;
+const forgetTap = () => (lastTap = null);
+function repeatedTap(key, e = null) {
+  const t = performance.now();
+  const at = e?.detail ? [e.clientX, e.clientY] : null; // a click from the keyboard has no point
+  const was = lastTap;
+  if (was && t - was.t < DOUBLE_TAP_MS && (was.key === key || (at && was.at && Math.hypot(at[0] - was.at[0], at[1] - was.at[1]) < SAME_POINT_PX))) return true;
+  lastTap = { key, t, at };
+  return false;
+}
 
 // Long press (500 ms without moving more than 10 px) = «…»; the click that ends it is ignored.
 function useLongPress(fn) {
@@ -270,50 +325,243 @@ function useLongPress(fn) {
   return [handlers, consumed];
 }
 
-// One row of the picker: tap = one portion (or the configurator when a choice is required), «…» or a
-// long press = the amount sheet.
-function PickRow({ item, presetId, date }) {
-  const name = rowName(item, presetId);
-  const config = needsConfig(item) && !presetId;
-  const openMore = () => openAmount({ item, presetId, date });
-  const [press, longPressed] = useLongPress(openMore);
-  let sub;
-  if (config) {
-    const missing = (item.options?.groups || []).filter((g) => g.options.filter((o) => o.default).length < (g.min || 0)).map((g) => g.name);
-    sub = `${placeName(item.place)} · выбрать: ${missing.join(', ')}`;
-  } else {
-    const qty = oneTapQty(item);
-    const v = entryValues(item, { qty, opts: presetId ? { choice: choiceOf(item, presetId) } : null });
-    sub = glue([placeName(item.place), fmtQty(item, qty), kcalText(v.kcal, item.confidence === 'low'), proteinText(v.protein)].filter(Boolean).join(' · '));
-  }
-  const tap = async () => {
-    if (longPressed()) return;
-    const key = `${item.id}\u0000${presetId || ''}`;
-    const t = performance.now();
-    if (t - (lastTap.get(key) ?? -Infinity) < DOUBLE_TAP_MS) return;
-    lastTap.set(key, t);
-    if (config) {
-      openMore();
-      return;
-    }
-    try {
-      const { entry } = await app.store.addFood({ itemId: item.id, presetId, date });
-      added(entry);
-    } catch (err) {
-      fail(err);
-    }
+// A row of the picker: a tap, and «…» or a long press for the sheet with the amounts.
+function PickLine({ name, moreLabel, tapKey, onTap, onMore, children }) {
+  const [press, longPressed] = useLongPress(onMore);
+  const tap = (e) => {
+    if (longPressed() || repeatedTap(tapKey, e)) return;
+    onTap();
   };
   return html`<li class="food-pick">
     <button type="button" class="row food-pick__main" ...${press} onClick=${tap}>
       <span class="row__title">${name}</span>
-      <span class="row__sub">${sub}</span>
+      ${children}
     </button>
-    <button type="button" class="icon-btn food-pick__more" aria-label=${`Количество и опции: ${name}`} onClick=${openMore}><${Icon} name="more" /></button>
+    <button type="button" class="icon-btn food-pick__more" aria-label=${`${moreLabel}: ${name}`} onClick=${onMore}><${Icon} name="more" /></button>
   </li>`;
+}
+
+// What one tap gives: «Столовая · 1 порция · 512 ккал · Б 25».
+function portionText(item, presetId) {
+  const qty = oneTapQty(item);
+  const v = entryValues(item, { qty, opts: presetId ? { choice: choiceOf(item, presetId) } : null });
+  return glue([placeName(item.place), fmtQty(item, qty), kcalText(v.kcal, item.confidence === 'low'), proteinText(v.protein)].filter(Boolean).join(' · '));
+}
+
+// A dish: tap = one portion (or the configurator when a choice is required), «…» = the amount sheet.
+function PickRow({ item, presetId, date }) {
+  const config = needsConfig(item) && !presetId;
+  const openMore = () => openAmount({ item, presetId, date });
+  let sub;
+  if (config) {
+    const missing = (item.options?.groups || []).filter((g) => g.options.filter((o) => o.default).length < (g.min || 0)).map((g) => g.name);
+    sub = `${placeName(item.place)} · выбрать: ${missing.join(', ')}`;
+  } else sub = portionText(item, presetId);
+  return html`<${PickLine} name=${rowName(item, presetId)} moreLabel="Количество и опции" tapKey=${`${item.id}\u0000${presetId || ''}`}
+    onTap=${config ? openMore : () => addDish({ itemId: item.id, presetId, date })} onMore=${openMore}>
+    <span class="row__sub">${sub}</span>
+  <//>`;
 }
 
 function added(entry) {
   app.ui.toast(`Добавлено: ${entry.name}`, { action: { label: 'Отменить', fn: () => app.store.deleteFood(entry.id).catch(fail) }, ms: 5000 });
+}
+
+async function addDish(what) {
+  try {
+    added((await app.store.addFood(what)).entry);
+  } catch (err) {
+    fail(err);
+  }
+}
+
+// ---------------------------------------------------------------- sets
+
+// «Котлета, Пюре и ещё 2»
+function shortList(rows, max, sep = ', ') {
+  const names = rows.slice(0, max).map((r) => rowName(r.item, r.presetId));
+  return `${names.join(sep)}${rows.length > max ? ` и ещё${NB}${rows.length - max}` : ''}`;
+}
+
+const partsOf = (rows) => rows.map((r) => ({ itemId: r.item.id, qty: r.qty, opts: r.opts }));
+
+// A saved set (savedSets) and one from the diary (setsFromLog) as the picker shows them. The place is
+// in the line under the name, so the title of a set from the diary goes without it.
+const savedView = ({ item, rows, missing }) => ({ key: item.id, item, name: item.name, place: item.place, parts: partsOf(rows), rows, missing });
+const historyView = ({ key, place, parts, rows }) => ({ key, item: null, name: setTitle('', rows), place, parts, rows, missing: [] });
+
+// → whether it was added
+async function addSet({ parts, date = null, name }) {
+  try {
+    const { entries } = await app.store.addFoodSet({ parts, date });
+    const ids = entries.map((e) => e.id);
+    app.ui.toast(`Добавлено: ${name}`, { action: { label: 'Отменить', fn: () => app.store.deleteFoods(ids).catch(fail) }, ms: 5000 });
+    return true;
+  } catch (err) {
+    fail(err);
+    return false;
+  }
+}
+
+// A set: tap = all its dishes, «…» = its sheet. With a dish gone from the catalog a tap opens the sheet.
+function SetRow({ set, date }) {
+  const { item, rows, missing, parts } = set;
+  const open = () => openSet(set, date);
+  const v = partsValues(rows);
+  const place = String(set.place ?? '').trim();
+  const sub = missing.length
+    ? `нет в каталоге: ${missing.length} — откройте набор`
+    : [place, `${rows.length} ${plural(rows.length, 'блюдо', 'блюда', 'блюд')}`, kcalText(v.kcal, v.low), proteinText(v.protein)].filter(Boolean).join(' · ');
+  const add = () => addSet({ parts, date, name: item ? item.name : shortList(rows, 2, ' + ') });
+  return html`<${PickLine} name=${set.name} moreLabel="Состав набора" tapKey=${`set:${set.key}`} onTap=${missing.length ? open : add} onMore=${open}>
+    <span class="row__sub">${glue(sub)}</span>
+    ${item && rows.length ? html`<span class="row__sub">${shortList(rows, 3)}</span>` : null}
+  <//>`;
+}
+
+// The sheet of a set: a saved one, one from the diary (nothing is saved until «Сохранить набор») or a
+// new one (`set` null).
+function openSet(set, date = null) {
+  openSheet((close) => html`<${SetSheet} set=${set} date=${date} onClose=${close} />`);
+}
+
+const MAX_SET_FOUND = 20;
+let partSeq = 0;
+// `text`: the amount as typed; null = `qty` as it was (it may have more digits than are shown).
+const draftPart = (p) => ({ key: `p${partSeq++}`, itemId: p.itemId, qty: p.qty, opts: p.opts ?? null, text: null });
+const draftSig = (d) => JSON.stringify([d.name, d.place, d.parts.map(({ key, ...p }) => p)]);
+
+function SetSheet({ set, date, onClose }) {
+  const st = app.store.state;
+  const id = set?.item?.id ?? null;
+  const [init] = useState(() => ({
+    name: set?.item?.name ?? '',
+    place: set?.place ?? '',
+    // A saved set with all it was saved with, the dishes gone since too.
+    parts: (set?.item ? set.item.options?.items || [] : set?.parts || []).map(draftPart),
+  }));
+  const [d, setD] = useState(init);
+  const [query, setQuery] = useState('');
+  const [busy, setBusy] = useState(false);
+  const patch = (p) => setD((x) => ({ ...x, ...p }));
+  const patchPart = (key, p) => setD((x) => ({ ...x, parts: x.parts.map((y) => (y.key === key ? { ...y, ...p } : y)) }));
+  if (id && st.foodItems.get(id)?.deleted !== false) {
+    return html`<${Sheet} title="Набор" onClose=${onClose}><p class="muted">Набор удалён.</p><//>`;
+  }
+
+  const lines = d.parts.map((p) => {
+    const qty = p.text == null ? p.qty : parseNum(p.text);
+    const ok = typeof qty === 'number' && qty > 0 && qty <= ITEM_LIMITS.defaultQty;
+    const row = resolveParts([{ itemId: p.itemId, qty: ok ? qty : 0, opts: p.opts }], st.foodItems).rows[0] || null;
+    return { p, ok, row, item: st.foodItems.get(p.itemId) };
+  });
+  const rows = lines.map((l) => l.row).filter(Boolean);
+  const whole = rows.length === lines.length;
+  const amountsOk = lines.every((l) => !l.row || l.ok);
+  const values = partsValues(rows);
+  const ready = whole && amountsOk && !busy;
+  const dirty = draftSig(d) !== draftSig(init);
+  const canSave = ready && lines.length >= 2 && !!d.name.trim() && (!id || dirty);
+  const composition = setTitle('', rows);
+
+  const add = async () => {
+    setBusy(true);
+    const name = d.name.trim() || shortList(rows, 2, ' + ');
+    if (await addSet({ parts: partsOf(rows), date, name })) onClose();
+    else setBusy(false);
+  };
+  const save = async () => {
+    setBusy(true);
+    try {
+      const rec = await app.store.saveFoodSet({ id, name: d.name.trim(), place: d.place.trim(), parts: partsOf(rows) });
+      app.ui.toast(`Набор «${rec.name}» сохранён`);
+      onClose();
+    } catch (err) {
+      fail(err);
+      setBusy(false);
+    }
+  };
+  const remove = async () => {
+    try {
+      const rec = await app.store.setFoodSetDeleted(id, true);
+      app.ui.toast(`Удалён набор «${rec.name}»`, { action: { label: 'Вернуть', fn: () => app.store.setFoodSetDeleted(id, false).catch(fail) } });
+      onClose();
+    } catch (err) {
+      fail(err);
+    }
+  };
+  // One more portion of a dish that is already in the set goes to its row.
+  const addPart = ({ item, presetId }) => {
+    // One guard for the list: the rows move down when a dish is added.
+    if (repeatedTap('set-part')) return;
+    const opts = presetId ? { choice: choiceOf(item, presetId), preset: presetId } : null;
+    const same = lines.find((l) => l.row && l.ok && l.row.item.id === item.id && !optionsChanged(item, { opts: l.row.opts }, opts));
+    if (same) patchPart(same.p.key, { qty: Math.round((same.row.qty + oneTapQty(item)) * 1000) / 1000, text: null });
+    else patch({ parts: [...d.parts, draftPart({ itemId: item.id, qty: oneTapQty(item), opts })] });
+  };
+
+  const q = query.trim();
+  const found = q ? searchItems(st.foodItems, q) : [];
+  const footer = html`<button type="button" class="btn btn--primary" disabled=${!ready || !lines.length} onClick=${add}>Добавить в дневник</button>
+    <button type="button" class="btn" disabled=${!canSave} onClick=${save}>${id ? 'Сохранить' : 'Сохранить набор'}</button>`;
+  return html`<${Sheet} title=${id || !set ? (id ? 'Набор' : 'Новый набор') : 'Набор из дневника'} onClose=${onClose} footer=${footer} dirty=${dirty}>
+    <div class="food-set">
+      <div class="sheet__section">
+        <label class="sheet__label" for="food-set-name">Название</label>
+        <input id="food-set-name" class="input" maxlength="120" autocomplete="off" placeholder=${composition || 'например, Обед'} value=${d.name}
+          onInput=${(e) => patch({ name: e.currentTarget.value })} />
+      </div>
+      <div class="sheet__section">
+        <label class="sheet__label" for="food-set-place">Место, необязательно</label>
+        <input id="food-set-place" class="input" maxlength="60" autocomplete="off" value=${d.place} onInput=${(e) => patch({ place: e.currentTarget.value })} />
+      </div>
+      <div class="sheet__label">Состав</div>
+      ${lines.length
+        ? html`<ul class="rows" aria-label="Состав">${lines.map((l) => html`<${PartRow} key=${l.p.key} line=${l}
+            onText=${(text) => patchPart(l.p.key, { text })} onRemove=${() => patch({ parts: d.parts.filter((p) => p.key !== l.p.key) })} />`)}</ul>`
+        : html`<p class="muted nutr-small">Пока пусто. Найдите блюда ниже.</p>`}
+      ${amountsOk ? null : html`<p class="warn-line" role="alert">Количество — число больше 0 и не больше 5000.</p>`}
+      <div class="sheet__section">
+        <label class="sheet__label" for="food-set-search">Добавить блюдо</label>
+        <input id="food-set-search" class="input" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+          placeholder="Блюдо или место" value=${query} onInput=${(e) => setQuery(e.currentTarget.value)} />
+        ${found.length
+          ? html`<ul class="rows food-set__found" aria-label="Найденные блюда">${found.slice(0, MAX_SET_FOUND).map((r) => {
+              const config = needsConfig(r.item) && !r.presetId;
+              return html`<li key=${`${r.item.id}:${r.presetId || ''}`}><button type="button" class="row" disabled=${config} onClick=${() => addPart(r)}>
+                <span class="row__title">${rowName(r.item, r.presetId)}</span>
+                <span class="row__sub">${config ? `${placeName(r.item.place)} · сначала сохраните пресет` : portionText(r.item, r.presetId)}</span>
+              </button></li>`;
+            })}</ul>
+            ${found.length > MAX_SET_FOUND ? html`<p class="muted nutr-small">Показаны первые ${MAX_SET_FOUND} из ${found.length} — уточните запрос.</p>` : null}`
+          : q ? html`<p class="muted nutr-small">Ничего не нашлось.</p>` : null}
+      </div>
+      <p class="food-total num" aria-live="polite">${rows.length ? `Итого: ${glue(dayLine({ ...values, approx: values.low }))}` : ''}</p>
+      ${id ? html`<button type="button" class="btn btn--block btn--danger food-remove" onClick=${remove}>Удалить набор</button>` : null}
+    </div>
+  <//>`;
+}
+
+// One dish of the set: its amount in ml/g or in portions, what it gives, «убрать».
+function PartRow({ line: { p, ok, row, item }, onText, onRemove }) {
+  const name = row ? rowName(row.item, row.presetId) : item?.name || p.itemId;
+  const unit = row?.item.per === '100' ? UNIT_LABEL[row.item.unit] : 'порц.';
+  let sub;
+  if (!row) sub = item && !item.deleted ? 'варианты изменились — уберите и добавьте снова' : 'нет в каталоге — уберите из набора';
+  else if (ok) {
+    const v = partsValues([row]);
+    const opts = optsSummary(row.item, row.opts);
+    sub = glue([row.item.per === '100' ? '' : fmtQty(row.item, row.qty), kcalText(v.kcal, v.low), proteinText(v.protein), opts].filter(Boolean).join(' · '));
+  } else sub = 'укажите количество';
+  return html`<li class="food-part">
+    <span class="row__title">${name}</span>
+    <button type="button" class="icon-btn food-part__remove" aria-label=${`Убрать: ${name}`} onClick=${onRemove}><${Icon} name="close" /></button>
+    <span class=${'row__sub' + (row ? '' : ' food-part__gone')}>${sub}</span>
+    ${row
+      ? html`<label class="food-part__qty"><input class="input num" inputmode="decimal" autocomplete="off" aria-label=${`Количество, ${unit}: ${name}`} aria-invalid=${ok ? null : 'true'}
+          value=${p.text ?? fmtNum(p.qty, 2)} onInput=${(e) => onText(e.currentTarget.value)} /><span>${unit}</span></label>`
+      : null}
+  </li>`;
 }
 
 // ---------------------------------------------------------------- the amount sheet
